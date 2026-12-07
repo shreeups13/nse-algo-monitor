@@ -194,15 +194,7 @@ def to_excel_bytes(df: pd.DataFrame) -> bytes:
 st.set_page_config(page_title="NSE 1% Equity Scanner", layout="wide")
 st.title("NSE 1% Target Equity Scanner")
 
-# Optional 1-minute auto-refresh if streamlit-autorefresh is installed
 auto_refresh = st.sidebar.checkbox("Auto-refresh every 60s", value=True)
-if auto_refresh:
-    try:
-        from streamlit_autorefresh import st_autorefresh
-        st_autorefresh(interval=60_000, key="nse_1pct_autorefresh")
-    except ImportError:
-        st.sidebar.caption("Tip: `pip install streamlit-autorefresh` for automatic 60s ticks.")
-
 interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=0)
 period = "6mo" if interval == "1d" else "5d"
 
@@ -223,41 +215,48 @@ trade_filter = st.sidebar.radio(
 if st.sidebar.button("Refresh Now"):
     st.cache_data.clear()
 
-df_signals, last_scan_ist = run_scanner(
-    tickers=tuple(WATCHLIST),
-    interval=interval,
-    period=period,
-    min_price=float(min_price),
-    max_price=float(max_price),
-    rsi_min=float(rsi_min),
-    rsi_max=float(rsi_max),
-    rvol_min=float(rvol_min),
-    atr_pct_min=float(atr_pct_min),
-)
 
-st.caption(f"Last Scan: **{last_scan_ist}** | Watchlist Size: **{len(WATCHLIST)}** NSE stocks")
+@st.fragment(run_every="60s" if auto_refresh else None)
+def render_live_scanner():
+    df_signals, last_scan_ist = run_scanner(
+        tickers=tuple(WATCHLIST),
+        interval=interval,
+        period=period,
+        min_price=float(min_price),
+        max_price=float(max_price),
+        rsi_min=float(rsi_min),
+        rsi_max=float(rsi_max),
+        rvol_min=float(rvol_min),
+        atr_pct_min=float(atr_pct_min),
+    )
 
-if df_signals.empty:
-    st.info("No stocks currently match all filter conditions.")
-else:
-    if trade_filter == "CMP > Entry":
-        filtered = df_signals[df_signals["CMP"] > df_signals["Entry"]]
-    elif trade_filter == "CMP < Entry":
-        filtered = df_signals[df_signals["CMP"] < df_signals["Entry"]]
+    status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
+    st.caption(f"Last Scan: **{last_scan_ist}** | Status: **{status_label}** | Watchlist: **{len(WATCHLIST)}** NSE stocks")
+
+    if df_signals.empty:
+        st.info("No stocks currently match all filter conditions.")
     else:
-        filtered = df_signals
+        if trade_filter == "CMP > Entry":
+            filtered = df_signals[df_signals["CMP"] > df_signals["Entry"]]
+        elif trade_filter == "CMP < Entry":
+            filtered = df_signals[df_signals["CMP"] < df_signals["Entry"]]
+        else:
+            filtered = df_signals
 
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Active Setups", len(filtered))
-    m2.metric("Top RVOL", f"{filtered['RVOL'].max():.2f}x" if not filtered.empty else "—")
-    m3.metric("Avg ATR %", f"{filtered['ATR_Pct'].mean():.2f}%" if not filtered.empty else "—")
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Active Setups", len(filtered))
+        m2.metric("Top RVOL", f"{filtered['RVOL'].max():.2f}x" if not filtered.empty else "—")
+        m3.metric("Avg ATR %", f"{filtered['ATR_Pct'].mean():.2f}%" if not filtered.empty else "—")
 
-    st.dataframe(filtered, use_container_width=True, hide_index=True)
+        st.dataframe(filtered, use_container_width=True, hide_index=True)
 
-    if not filtered.empty:
-        st.download_button(
-            label="Download Setups (.xlsx)",
-            data=to_excel_bytes(filtered),
-            file_name=f"nse_1pct_setups_{datetime.now(IST).strftime('%Y%m%d_%H%M')}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
+        if not filtered.empty:
+            st.download_button(
+                label="Download Setups (.xlsx)",
+                data=to_excel_bytes(filtered),
+                file_name=f"nse_1pct_setups_{datetime.now(IST).strftime('%Y%m%d_%H%M')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+
+
+render_live_scanner()
