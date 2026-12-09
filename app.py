@@ -48,7 +48,6 @@ def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback:
     if len(recent) < 5:
         return np.nan, np.nan
 
-    # Swing highs (local peaks) and swing lows (local troughs)
     swing_highs = recent["High"][
         (recent["High"] >= recent["High"].shift(1)) & (recent["High"] >= recent["High"].shift(-1))
     ]
@@ -62,12 +61,10 @@ def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback:
     nearest_supply = float(above_supply.min()) if not above_supply.empty else float(recent["High"].max())
     nearest_demand = float(below_demand.max()) if not below_demand.empty else float(recent["Low"].min())
 
-    # If current price broke above recent range highs, project next supply via 2x session range
     if nearest_supply <= current_price:
         rng = float(recent["High"].max() - recent["Low"].min())
         nearest_supply = current_price + max(rng, current_price * 0.015)
 
-    # If current price broke below recent range lows, project next demand via 2x session range
     if nearest_demand >= current_price:
         rng = float(recent["High"].max() - recent["Low"].min())
         nearest_demand = current_price - max(rng, current_price * 0.015)
@@ -77,6 +74,7 @@ def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback:
 
 def analyze_stock(
     df: pd.DataFrame,
+    interval: str = "5m",
     rvol_min: float = 1.5,
     atr_pct_min: float = 0.4,
     base_bars: int = 3,
@@ -89,23 +87,26 @@ def analyze_stock(
     if len(data) < max(atr_period, rsi_period, rvol_period) + 2:
         return None
 
-    # 1. Session-anchored VWAP & Opening Base (first N candles of current IST session)
-    if isinstance(data.index, pd.DatetimeIndex):
+    # 1. Baseline & Base Range
+    typical_price = (data["High"] + data["Low"] + data["Close"]) / 3
+    if interval == "1d":
+        # Rolling 20-day VWAP proxy for daily charts; prior candle sets the breakout base
+        data["VWAP"] = (typical_price * data["Volume"]).rolling(20).sum() / data["Volume"].rolling(20).sum().replace(0, np.nan)
+        base_slice = data.iloc[-2:-1]
+    elif isinstance(data.index, pd.DatetimeIndex):
         ist_index = data.index.tz_convert(IST) if data.index.tz is not None else data.index.tz_localize(IST)
         session_dates = ist_index.date
         latest_date = session_dates[-1]
         today_df = data[session_dates == latest_date]
 
-        typical_price = (data["High"] + data["Low"] + data["Close"]) / 3
         cum_pv = (typical_price * data["Volume"]).groupby(session_dates).cumsum()
         cum_vol = data["Volume"].groupby(session_dates).cumsum().replace(0, np.nan)
         data["VWAP"] = cum_pv / cum_vol
+        base_slice = today_df.iloc[: min(base_bars, len(today_df))]
     else:
-        today_df = data.tail(20)
-        typical_price = (data["High"] + data["Low"] + data["Close"]) / 3
         data["VWAP"] = (typical_price * data["Volume"]).cumsum() / data["Volume"].cumsum().replace(0, np.nan)
+        base_slice = data.iloc[-2:-1]
 
-    base_slice = today_df.iloc[: min(base_bars, len(today_df))]
     base_high = float(base_slice["High"].max())
     base_low = float(base_slice["Low"].min())
     base_mid = (base_high + base_low) / 2.0
@@ -117,7 +118,7 @@ def analyze_stock(
     rs = avg_gain / avg_loss.replace(0, np.nan)
     data["RSI_14"] = 100 - (100 / (1 + rs))
 
-    # 3. RVOL (20) & Volume Trend
+    # 3. RVOL (20)
     avg_vol = data["Volume"].rolling(window=rvol_period).mean().replace(0, np.nan)
     data["RVOL"] = data["Volume"] / avg_vol
 
@@ -143,6 +144,9 @@ def analyze_stock(
     atr_val = float(latest["ATR_14"])
     atr_pct_val = float(latest["ATR_Pct"])
 
+    if np.isnan(vwap_val) or np.isnan(rsi_val) or np.isnan(rvol_val) or np.isnan(atr_pct_val):
+        return None
+
     # 5. Demand & Supply Zones + Room to 1% Target
     demand_zone, supply_zone = detect_demand_supply_zones(data.iloc[:-1], cmp_val, lookback=40)
     room_to_supply_pct = ((supply_zone - cmp_val) / cmp_val) * 100
@@ -152,9 +156,9 @@ def analyze_stock(
     move_from_base_pct = ((cmp_val - base_mid) / base_mid) * 100
     vwap_dist_pct = abs((cmp_val - vwap_val) / vwap_val) * 100
 
-    # Movement Strength Score (0 - 100) for hitting a 1% move
+    effective_atr_min = max(atr_pct_min, 1.5) if interval == "1d" else atr_pct_min
     rvol_score = min(rvol_val / 3.0, 1.0) * 40.0
-    atr_score = min(atr_pct_val / (atr_pct_min * 2.5), 1.0) * 30.0
+    atr_score = min(atr_pct_val / (effective_atr_min * 2.5), 1.0) * 30.0
     momentum_score = min(vwap_dist_pct / 0.8, 1.0) * 30.0
     strength_score = round(rvol_score + atr_score + momentum_score, 1)
 
@@ -171,7 +175,7 @@ def analyze_stock(
         and (cmp_val > float(prev["High"]))
         and (55.0 <= rsi_val <= 72.0)
         and (rvol_val >= rvol_min)
-        and (atr_pct_val >= atr_pct_min)
+        and (atr_pct_val >= effective_atr_min)
         and (room_to_supply_pct >= min_room_pct)
     )
 
@@ -181,7 +185,7 @@ def analyze_stock(
         and (cmp_val < float(prev["Low"]))
         and (28.0 <= rsi_val <= 45.0)
         and (rvol_val >= rvol_min)
-        and (atr_pct_val >= atr_pct_min)
+        and (atr_pct_val >= effective_atr_min)
         and (room_to_demand_pct >= min_room_pct)
     )
 
@@ -258,6 +262,7 @@ def run_scanner(
 
                 res = analyze_stock(
                     df_t,
+                    interval=interval,
                     rvol_min=rvol_min,
                     atr_pct_min=atr_pct_min,
                     base_bars=base_bars,
@@ -303,11 +308,12 @@ def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
         )
 
 
-st.set_page_config(page_title="NSE 1% Base & Zone Scanner", layout="wide")
-st.title("NSE 1% Target Scanner — Opening Base, Demand/Supply & Strength")
+st.set_page_config(page_title="NSE 1% Scanner", layout="wide")
+st.subheader("NSE 1% Base & Zone Scanner")
 
 auto_refresh = st.sidebar.checkbox("Auto-refresh every 60s", value=True)
-interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m"], index=0)
+interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=0)
+period = "6mo" if interval == "1d" else "5d"
 
 col_p1, col_p2 = st.sidebar.columns(2)
 min_price = col_p1.number_input("Min Price (₹)", min_value=1.0, max_value=10000.0, value=30.0, step=10.0)
@@ -329,7 +335,7 @@ def render_live_scanner():
     df_signals, last_scan_ist = run_scanner(
         tickers=tuple(WATCHLIST),
         interval=interval,
-        period="5d",
+        period=period,
         min_price=float(min_price),
         max_price=float(max_price),
         rvol_min=float(rvol_min),
@@ -339,10 +345,10 @@ def render_live_scanner():
     )
 
     status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
-    st.caption(f"Last Scan: **{last_scan_ist}** | Status: **{status_label}** | Watchlist: **{len(WATCHLIST)}** NSE stocks")
+    st.caption(f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | Status: **{status_label}** | Watchlist: **{len(WATCHLIST)}** NSE stocks")
 
     if df_signals.empty:
-        st.info("No stocks currently meet the Opening-Base breakout, Demand/Supply room, and strength criteria.")
+        st.info("No stocks currently meet the base breakout, demand/supply room, and strength criteria.")
     else:
         if signal_filter == "BUY Only":
             filtered = df_signals[df_signals["Signal"] == "BUY"]
