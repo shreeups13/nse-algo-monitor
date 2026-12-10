@@ -1,195 +1,222 @@
-from datetime import datetime
-from zoneinfo import ZoneInfo
-
-import numpy as np
-import pandas as pd
 import streamlit as st
 import yfinance as yf
+import pandas as pd
+import numpy as np
+from datetime import datetime
+from zoneinfo import ZoneInfo
+from streamlit_autorefresh import st_autorefresh
 
-RAW_TICKERS = [
-    "KOTAKBANK","HDFCBANK","RELIANCE","BSE","ICICIBANK","TARIL","M&M","INFY","BAJAJ-AUTO","POLICYBZR",
-    "MARUTI","ADANIENSOL","BHARTIARTL","AXISBANK","TATASTEEL","LT","ADANIGREEN","APOLLOHOSP","TCS","SBIN",
-    "ADANIPOWER","MCX","COFORGE","ULTRACEMCO","ADANIENT","JIOFIN","EICHERMOT","SBILIFE","HINDALCO","BAJFINANCE",
-    "BHEL","FORTIS","SHRIRAMFIN","DIVISLAB","MAXHEALTH","TVSMOTOR","HEROMOTOCO","HCLTECH","ITC","KALYANKJIL",
-    "SUNPHARMA","DLF","GRASIM","TECHM","CGPOWER","BAJAJFINSV","BEL","JSWSTEEL","ADANIPORTS","POLYCAB",
-    "HYUNDAI","MOTHERSON","INDUSTOWER","VBL","HAL","DIXON","SWIGGY","COALINDIA","DRREDDY","TITAN",
-    "PFC","ASHOKLEY","WIPRO","INDIGO","ONGC","ZYDUSLIFE","INDHOTEL","POWERGRID","SONACOMS","CHOLAFIN",
-    "PERSISTENT","NAUKRI","RECLTD","MPHASIS","HDFCAMC","VEDL","NYKAA","DMART","LODHA","AUBANK",
-    "HINDUNILVR","ASIANPAINT","TRENT","LICI","GLENMARK","BOSCHLTD","BHARATFORG","HDFCLIFE","NESTLEIND","HAVELLS",
-    "BANKBARODA","SUZLON","PRESTIGE","OFSS","HINDPETRO","WAAREEENER","IDFCFIRSTB","BANDHANBNK","LTM","CUMMINSIND",
-    "LTF","ANGELONE","AUROPHARMA","HINDZINC","TATACONSUM","BRITANNIA","TORNTPHARM","BPCL","YESBANK","LUPIN",
-    "CANBK","CDSL","ABB","IOC","MFSL","MOTILALOFS","INDUSINDBK","NATIONALUM","ALKEM","MUTHOOTFIN",
-    "TATAPOWER","AMBUJACEM","MARICO","MAZDOCK","UNITDSPR","SHREECEM","UPL","NMDC","PIDILITIND","PNB",
-    "CIPLA","GAIL","REDINGTON","TIINDIA","LALPATHLAB","PHOENIXLTD","MANKIND","CAMS","TATAELXSI","BDL",
-    "ZEEL","OIL","IRFC","M&MFIN","KPITTECH","EXIDEIND","THERMAX","JINDALSTEL","GLAND","COCHINSHIP",
-    "BIOCON","DABUR","CROMPTON","SIEMENS","SAMMAANCAP","JSWENERGY","ESCORTS","UNOMINDA","GESHIP","AMBER",
-    "NCC","SRF","TEJASNET","EMAMILTD","HONASA","NAM-INDIA","GODREJPROP","KAJARIACER","NHPC","NAVINFLUOR",
-    "TATACHEM","COLPAL","KFINTECH","GODREJCP","IRCTC","JUBLFOOD","INOXWIND","BALKRISIND","VOLTAS","STARHEALTH",
-    "CYIENT","GRANULES","IPCALAB","PIRAMALFIN","NATCOPHARM","IREDA","SUPREMEIND","JSL","CASTROLIND","DELHIVERY",
-    "SBICARD","BALRAMCHIN","INDIANB","HUDCO","SHYAMMETL","OBEROIRLTY","MEDANTA","PETRONET","NBCC","CARBORUNIV",
-    "ATGL","BAJAJHFL","TATATECH","NH","ELECON","MRF","BAJAJHLDNG","COROMANDEL","ASTRAL","SCI",
-    "BEML","CONCOR","PVRINOX","SUMICHEM","IEX","POONAWALLA","IGL","MINDACORP","AAVAS","LTFOODS",
-    "ENDURANCE","TITAGARH","CANFINHOME","DEEPAKFERT","NIACL","PCBL","APOLLOTYRE","PIIND","HONAUT","ABSLAMC",
-    "LINDEINDIA","AJANTPHARM","PARADEEP","LTTS","ELGIEQUIP","SJVN","TRITURBINE","CESC","DEEPAKNTR","MGL",
-    "KEC","TATACOMM","GICRE","EIDPARRY","AARTIIND","RAILTEL","JBMA","USHAMART","HOMEFIRST","GLAXO",
-    "CONCORDBIO","TORNTPOWER","NTPCGREEN","SYNGENE","ABBOTINDIA","CHAMBLFERT","BRIGADE","BERGEPAINT","ACC","SUNDARMFIN",
-    "UBL","SCHAEFFLER","JKTYRE","BHARTIHEXA","CEATLTD","KPIL","JUBLINGREA","GILLETTE","CRISIL","ASAHIINDIA",
-    "TIMKEN","VTL","ATUL","DALBHARAT","AIAENG","KPRMILL","GODREJIND","SOBHA","INDIAMART","CIEINDIA",
-    "UCOBANK","IOB","BATAINDIA","ZYDUSWELL","FACT","RAMCOCEM","TRIDENT","UTIAMC","EIHOTEL","DOMS","ITI"
-]
+# ==========================================
+# 1. PAGE CONFIG & AUTO-REFRESH (1 MIN)
+# ==========================================
+st.set_page_config(page_title="NSE Early-Stage Breakout Engine", layout="wide")
+st_autorefresh(interval=60 * 1000, key="nse_early_scanner_refresh")
 
-UNIQUE_SYMBOLS = list(dict.fromkeys(RAW_TICKERS))
-NSE_TICKERS = [f"{sym}.NS" for sym in UNIQUE_SYMBOLS]
+IST = ZoneInfo("Asia/Kolkata")
+now_ist = datetime.now(IST)
 
-st.set_page_config(page_title="Initial-Stage Momentum Screener (60s Auto-Refresh)", layout="wide")
-st.title("Initial-Stage Momentum Screener (NSE)")
-st.caption("Auto-refreshes every 60 seconds when enabled.")
+# ==========================================
+# 2. WATCHLIST (292 NSE SYMBOLS)
+# ==========================================
+RAW_SYMBOLS = """
+KOTAKBANK,HDFCBANK,RELIANCE,BSE,ICICIBANK,TARIL,M&M,INFY,BAJAJ-AUTO,POLICYBZR,MARUTI,ADANIENSOL,BHARTIARTL,AXISBANK,TATASTEEL,LT,ADANIGREEN,APOLLOHOSP,TCS,SBIN,ADANIPOWER,MCX,COFORGE,ULTRACEMCO,ADANIENT,JIOFIN,EICHERMOT,SBILIFE,HINDALCO,BAJFINANCE,BHEL,FORTIS,SHRIRAMFIN,DIVISLAB,MAXHEALTH,TVSMOTOR,HEROMOTOCO,HCLTECH,ITC,KALYANKJIL,SUNPHARMA,DLF,GRASIM,TECHM,CGPOWER,BAJAJFINSV,BEL,JSWSTEEL,ADANIPORTS,POLYCAB,HYUNDAI,MOTHERSON,INDUSTOWER,VBL,HAL,DIXON,SWIGGY,COALINDIA,DRREDDY,TITAN,PFC,ASHOKLEY,WIPRO,INDIGO,ONGC,ZYDUSLIFE,INDHOTEL,POWERGRID,SONACOMS,CHOLAFIN,PERSISTENT,NAUKRI,RECLTD,MPHASIS,HDFCAMC,VEDL,NYKAA,DMART,LODHA,AUBANK,HINDUNILVR,ASIANPAINT,TRENT,LICI,GLENMARK,BOSCHLTD,BHARATFORG,HDFCLIFE,NESTLEIND,HAVELLS,BANKBARODA,SUZLON,PRESTIGE,OFSS,HINDPETRO,WAAREEENER,IDFCFIRSTB,BANDHANBNK,LTM,CUMMINSIND,LTF,ANGELONE,AUROPHARMA,HINDZINC,TATACONSUM,BRITANNIA,TORNTPHARM,BPCL,YESBANK,LUPIN,CANBK,CDSL,ABB,IOC,MFSL,MOTILALOFS,INDUSINDBK,NATIONALUM,ALKEM,MUTHOOTFIN,TATAPOWER,AMBUJACEM,MARICO,MAZDOCK,UNITDSPR,SHREECEM,UPL,NMDC,PIDILITIND,PNB,CIPLA,GAIL,REDINGTON,TIINDIA,LALPATHLAB,PHOENIXLTD,MANKIND,CAMS,TATAELXSI,BDL,ZEEL,OIL,IRFC,M&MFIN,KPITTECH,EXIDEIND,THERMAX,JINDALSTEL,GLAND,COCHINSHIP,BIOCON,DABUR,CROMPTON,SIEMENS,SAMMAANCAP,JSWENERGY,ESCORTS,UNOMINDA,GESHIP,AMBER,NCC,SRF,TEJASNET,EMAMILTD,HONASA,NAM-INDIA,GODREJPROP,KAJARIACER,NHPC,NAVINFLUOR,TATACHEM,COLPAL,KFINTECH,GODREJCP,IRCTC,JUBLFOOD,INOXWIND,BALKRISIND,VOLTAS,STARHEALTH,CYIENT,GRANULES,IPCALAB,PIRAMALFIN,NATCOPHARM,IREDA,SUPREMEIND,JSL,CASTROLIND,DELHIVERY,SBICARD,BALRAMCHIN,INDIANB,HUDCO,SHYAMMETL,OBEROIRLTY,MEDANTA,PETRONET,NBCC,CARBORUNIV,ATGL,BAJAJHFL,TATATECH,NH,ELECON,MRF,BAJAJHLDNG,COROMANDEL,ASTRAL,SCI,BEML,CONCOR,PVRINOX,SUMICHEM,IEX,POONAWALLA,IGL,MINDACORP,AAVAS,LTFOODS,ENDURANCE,TITAGARH,CANFINHOME,DEEPAKFERT,NIACL,PCBL,APOLLOTYRE,PIIND,HONAUT,ABSLAMC,LINDEINDIA,AJANTPHARM,PARADEEP,LTTS,ELGIEQUIP,SJVN,TRITURBINE,CESC,DEEPAKNTR,MGL,KEC,TATACOMM,GICRE,EIDPARRY,AARTIIND,RAILTEL,JBMA,USHAMART,HOMEFIRST,GLAXO,CONCORDBIO,TORNTPOWER,NTPCGREEN,SYNGENE,ABBOTINDIA,CHAMBLFERT,BRIGADE,BERGEPAINT,ACC,SUNDARMFIN,UBL,SCHAEFFLER,JKTYRE,BHARTIHEXA,CEATLTD,KPIL,JUBLINGREA,GILLETTE,CRISIL,ASAHIINDIA,TIMKEN,VTL,ATUL,DALBHARAT,AIAENG,KPRMILL,GODREJIND,SOBHA,INDIAMART,CIEINDIA,UCOBANK,IOB,BATAINDIA,ZYDUSWELL,FACT,RAMCOCEM,TRIDENT,UTIAMC,EIHOTEL,DOMS,ITI
+"""
+TICKERS = [f"{s.strip()}.NS" for s in RAW_SYMBOLS.replace("\n", "").split(",") if s.strip()]
 
+# ==========================================
+# 3. SIDEBAR PARAMETERS
+# ==========================================
+st.sidebar.header("⚙️ Early-Stage Scanner Filters")
+min_roc_5m = st.sidebar.number_input("Min 5m ROC(5) % (Trigger)", value=1.36, step=0.10)
+max_day_gain = st.sidebar.number_input("Max % Gain Cap (Avoid Late Chasing)", value=8.50, step=0.50)
+min_rvol = st.sidebar.number_input("Min 5m RVOL (Volume Surge)", value=2.50, step=0.25)
+max_base_range = st.sidebar.number_input("Max Prior-Close Base Range %", value=1.00, step=0.10)
+require_htf_trend = st.sidebar.checkbox("Require Daily Price > 50 & 200 EMA", value=True)
+require_htf_roc = st.sidebar.checkbox("Require Daily ROC(10) > 1.36%", value=False)
+only_active_entry = st.sidebar.checkbox("Show Only Active Trades (CMP > Entry)", value=False)
 
-def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    close = df["Close"]
-    high = df["High"]
-    vol = df["Volume"]
+# ==========================================
+# 4. DATA FETCHING & INDICATOR ENGINE
+# ==========================================
+@st.cache_data(ttl=55)
+def fetch_market_data(tickers):
+    daily_df = yf.download(tickers, period="1y", interval="1d", group_by="ticker", threads=True, progress=False)
+    intra_df = yf.download(tickers, period="5d", interval="5m", group_by="ticker", threads=True, progress=False)
+    return daily_df, intra_df
 
-    df["EMA_20"] = close.ewm(span=20, adjust=False).mean()
-    df["ROC_5"] = close.pct_change(5) * 100.0
-    df["ROC_14"] = close.pct_change(14) * 100.0
-
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    df["RSI_14"] = 100.0 - (100.0 / (1.0 + rs))
-
-    df["Prev_High_10"] = high.shift(1).rolling(10).max()
-    df["Vol_SMA_20"] = vol.rolling(20).mean()
-    df["Vol_Ratio"] = vol / df["Vol_SMA_20"].replace(0, np.nan)
-
-    return df
-
-
-@st.cache_data(ttl=55, show_spinner=False)
-def fetch_market_data(tickers: tuple[str, ...], interval: str, period: str) -> pd.DataFrame:
-    return yf.download(
-        tickers=list(tickers),
-        period=period,
-        interval=interval,
-        group_by="ticker",
-        auto_adjust=True,
-        threads=True,
-        progress=False,
-    )
-
-
-def scan_initial_stage(
-    interval: str,
-    period: str,
-    min_roc5: float,
-    min_rsi14: float,
-    min_vol_ratio: float,
-) -> pd.DataFrame:
-    data = fetch_market_data(tuple(NSE_TICKERS), interval=interval, period=period)
-    matches = []
-
-    for raw_sym, yf_sym in zip(UNIQUE_SYMBOLS, NSE_TICKERS):
-        try:
-            if isinstance(data.columns, pd.MultiIndex):
-                if yf_sym not in data.columns.get_level_values(0):
-                    continue
-                df = data[yf_sym].dropna(how="all")
-            else:
-                df = data.dropna(how="all")
-
-            if len(df) < 25:
-                continue
-
-            ind = compute_indicators(df)
-            curr = ind.iloc[-1]
-            prev = ind.iloc[-2]
-
-            cond_breakout = (curr["Close"] > curr["Prev_High_10"]) and (curr["Close"] > curr["EMA_20"])
-            cond_momentum = (
-                (curr["ROC_5"] >= min_roc5)
-                and (curr["ROC_5"] > prev["ROC_5"])
-                and (curr["RSI_14"] >= min_rsi14)
-                and (curr["RSI_14"] < 85.0)
-            )
-            cond_volume = curr["Vol_Ratio"] >= min_vol_ratio
-
-            if cond_breakout and cond_momentum and cond_volume:
-                matches.append({
-                    "Symbol": raw_sym,
-                    "Close": round(float(curr["Close"]), 2),
-                    "EMA_20": round(float(curr["EMA_20"]), 2),
-                    "ROC_5 (%)": round(float(curr["ROC_5"]), 2),
-                    "ROC_14 (%)": round(float(curr["ROC_14"]), 2),
-                    "RSI_14": round(float(curr["RSI_14"]), 1),
-                    "Vol_Ratio": round(float(curr["Vol_Ratio"]), 2),
-                })
-        except Exception:
-            continue
-
-    if not matches:
+def extract_ticker_df(multi_df, ticker):
+    try:
+        if isinstance(multi_df.columns, pd.MultiIndex):
+            if ticker in multi_df.columns.get_level_values(0):
+                df = multi_df[ticker].dropna(how="all")
+                return df
+        return pd.DataFrame()
+    except Exception:
         return pd.DataFrame()
 
-    return (
-        pd.DataFrame(matches)
-        .sort_values(by=["ROC_5 (%)", "Vol_Ratio"], ascending=False)
-        .reset_index(drop=True)
+def analyze_stock(ticker, d_df, i_df):
+    if d_df.empty or i_df.empty or len(d_df) < 200 or len(i_df) < 30:
+        return None
+
+    # --- A. Daily HTF Filters ---
+    d_close = d_df["Close"]
+    ema50 = d_close.ewm(span=50, adjust=False).mean().iloc[-1]
+    ema200 = d_close.ewm(span=200, adjust=False).mean().iloc[-1]
+    daily_roc10 = ((d_close.iloc[-1] - d_close.iloc[-11]) / d_close.iloc[-11]) * 100
+    prev_day_close = d_close.iloc[-2] if len(d_close) >= 2 else d_close.iloc[-1]
+
+    # --- B. 5-Min Intraday Setup ---
+    i_df = i_df.copy()
+    if i_df.index.tz is None:
+        i_df.index = i_df.index.tz_localize("UTC").tz_convert(IST)
+    else:
+        i_df.index = i_df.index.tz_convert(IST)
+
+    # Separate today's candles vs previous session's closing base
+    dates = i_df.index.date
+    latest_date = dates[-1]
+    today_df = i_df[dates == latest_date]
+    prev_df = i_df[dates < latest_date]
+
+    if len(today_df) < 2 or len(prev_df) < 10:
+        return None
+
+    # Reference Previous Close from intraday/daily
+    ref_prev_close = prev_df["Close"].iloc[-1]
+    cmp = today_df["Close"].iloc[-1]
+    day_chg_pct = ((cmp - ref_prev_close) / ref_prev_close) * 100
+
+    # Prior Session Base Compression (last 6 candles = 30 mins of previous day)
+    base_window = prev_df.tail(6)
+    base_high = base_window["High"].max()
+    base_low = base_window["Low"].min()
+    base_range_pct = ((base_high - base_low) / base_low) * 100
+
+    # 5-Min ROC(5) & ROC(3)
+    roc_5m = ((i_df["Close"].iloc[-1] - i_df["Close"].iloc[-6]) / i_df["Close"].iloc[-6]) * 100
+    roc_3m = ((i_df["Close"].iloc[-1] - i_df["Close"].iloc[-4]) / i_df["Close"].iloc[-4]) * 100
+
+    # 5-Min Relative Volume (RVOL)
+    avg_vol_20 = i_df["Volume"].iloc[-21:-1].mean()
+    curr_vol = i_df["Volume"].iloc[-1]
+    rvol = (curr_vol / avg_vol_20) if avg_vol_20 > 0 else 0
+
+    # 5-Min Candle Strength & ATR(14)
+    last_candle = today_df.iloc[-1]
+    prev_candle = today_df.iloc[-2]
+    candle_range = last_candle["High"] - last_candle["Low"]
+    body_ratio = abs(last_candle["Close"] - last_candle["Open"]) / candle_range if candle_range > 0 else 0
+    is_green = last_candle["Close"] > last_candle["Open"]
+    is_bos = last_candle["Close"] > prev_candle["High"] and cmp > base_high
+
+    # ATR(14) on 5m (scaled ~1.7x for 15m volatility buffer)
+    tr = np.maximum(
+        i_df["High"] - i_df["Low"],
+        np.maximum(
+            abs(i_df["High"] - i_df["Close"].shift(1)),
+            abs(i_df["Low"] - i_df["Close"].shift(1))
+        )
+    )
+    atr_5m = tr.rolling(14).mean().iloc[-1]
+    atr_15m_est = atr_5m * 1.73
+
+    # Execution Levels (Rule Set)
+    entry_price = round(last_candle["High"] + (0.0005 * cmp), 2)
+    stop_loss = round(min(base_low, today_df["Low"].min()) - (0.5 * atr_15m_est), 2)
+    risk = max(entry_price - stop_loss, 0.05)
+    target_1 = round(entry_price + (2.0 * risk), 2)
+    target_2 = round(entry_price + (3.5 * risk), 2)
+
+    # Filter Evaluation
+    htf_trend_ok = (cmp > ema50) and (cmp > ema200)
+    htf_roc_ok = daily_roc10 > 1.36
+
+    if require_htf_trend and not htf_trend_ok:
+        return None
+    if require_htf_roc and not htf_roc_ok:
+        return None
+
+    # Early-stage momentum & base breakout check
+    if not (is_green and is_bos and body_ratio >= 0.55):
+        return None
+    if roc_5m < min_roc_5m or day_chg_pct > max_day_gain:
+        return None
+    if rvol < min_rvol or base_range_pct > max_base_range:
+        return None
+
+    stage = "EARLY IGNITION (1-3%)" if day_chg_pct <= 3.5 else "ACTIVE EXPANSION (3.5-8.5%)"
+
+    return {
+        "Symbol": ticker.replace(".NS", ""),
+        "Stage": stage,
+        "CMP": round(cmp, 2),
+        "Day Chg %": round(day_chg_pct, 2),
+        "5m ROC(5) %": round(roc_5m, 2),
+        "5m ROC(3) %": round(roc_3m, 2),
+        "5m RVOL": round(rvol, 2),
+        "Base Range %": round(base_range_pct, 2),
+        "Daily ROC(10) %": round(daily_roc10, 2),
+        "HTF EMA": "BULLISH" if htf_trend_ok else "MIXED",
+        "Entry Trigger": entry_price,
+        "Stop Loss": stop_loss,
+        "Target 1 (1:2)": target_1,
+        "Target 2 (1:3.5)": target_2,
+        "Signal Time (IST)": today_df.index[-1].strftime("%H:%M:%S")
+    }
+
+# ==========================================
+# 5. DASHBOARD UI
+# ==========================================
+st.title("⚡ NSE Early-Stage Opening-Base Breakout Scanner")
+st.caption(f"Last Scan: **{now_ist.strftime('%d-%b-%Y %H:%M:%S IST')}** | Universe: **{len(TICKERS)} NSE Stocks** | Auto-Refresh: **60s**")
+
+with st.spinner("Scanning 292 NSE stocks for tight-base breakouts, RVOL surges & ROC velocity..."):
+    daily_data, intra_data = fetch_market_data(TICKERS)
+    results = []
+    for t in TICKERS:
+        d_sub = extract_ticker_df(daily_data, t)
+        i_sub = extract_ticker_df(intra_data, t)
+        res = analyze_stock(t, d_sub, i_sub)
+        if res:
+            results.append(res)
+
+df_res = pd.DataFrame(results)
+
+if not df_res.empty:
+    if only_active_entry:
+        df_res = df_res[df_res["CMP"] > df_res["Entry Trigger"]]
+
+    df_res = df_res.sort_values(by=["5m RVOL", "5m ROC(5) %"], ascending=False).reset_index(drop=True)
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Breakout Candidates", len(df_res))
+    col2.metric("Early Ignition (<3.5%)", len(df_res[df_res["Day Chg %"] <= 3.5]))
+    col3.metric("Top 5m RVOL", f"{df_res['5m RVOL'].max()}x")
+    col4.metric("Top 5m ROC(5)", f"{df_res['5m ROC(5) %'].max()}%")
+
+    st.dataframe(
+        df_res,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "CMP": st.column_config.NumberColumn(format="₹%.2f"),
+            "Entry Trigger": st.column_config.NumberColumn(format="₹%.2f"),
+            "Stop Loss": st.column_config.NumberColumn(format="₹%.2f"),
+            "Target 1 (1:2)": st.column_config.NumberColumn(format="₹%.2f"),
+            "Target 2 (1:3.5)": st.column_config.NumberColumn(format="₹%.2f"),
+            "Day Chg %": st.column_config.NumberColumn(format="%.2f%%"),
+            "5m ROC(5) %": st.column_config.NumberColumn(format="%.2f%%"),
+            "5m ROC(3) %": st.column_config.NumberColumn(format="%.2f%%"),
+            "5m RVOL": st.column_config.NumberColumn(format="%.2fx"),
+        }
     )
 
-
-with st.sidebar:
-    st.header("Scan & Refresh Controls")
-    auto_refresh = st.toggle("Auto-refresh every 60s", value=True)
-    mode = st.selectbox("Timeframe Mode", ["Intraday (5m)", "Daily Swing (1d)"])
-
-    if mode == "Intraday (5m)":
-        interval, period = "5m", "5d"
-        default_roc5, default_rsi, default_vol = 1.5, 58.0, 1.8
-    else:
-        interval, period = "1d", "6mo"
-        default_roc5, default_rsi, default_vol = 4.0, 60.0, 1.5
-
-    min_roc5 = st.slider("Min ROC (5)", min_value=0.0, max_value=15.0, value=default_roc5, step=0.25)
-    min_rsi14 = st.slider("Min RSI (14)", min_value=40.0, max_value=80.0, value=default_rsi, step=1.0)
-    min_vol_ratio = st.slider("Min Volume Ratio (vs SMA 20)", min_value=1.0, max_value=5.0, value=default_vol, step=0.1)
-    manual_refresh = st.button("Refresh Now", type="primary")
-
-if manual_refresh:
-    fetch_market_data.clear()
-
-refresh_interval = 60 if auto_refresh else None
-
-
-@st.fragment(run_every=refresh_interval)
-def live_screener_panel():
-    ist_now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M:%S IST")
-    with st.spinner("Scanning NSE tickers..."):
-        df_hits = scan_initial_stage(
-            interval=interval,
-            period=period,
-            min_roc5=min_roc5,
-            min_rsi14=min_rsi14,
-            min_vol_ratio=min_vol_ratio,
-        )
-
-    st.write(f"**Last updated:** {ist_now} | **Auto-refresh:** {'ON (60s)' if auto_refresh else 'OFF'}")
-
-    if df_hits.empty:
-        st.info("No stocks currently match your initial-stage criteria.")
-    else:
-        st.success(f"Found {len(df_hits)} matching stocks")
-        st.dataframe(df_hits, use_container_width=True)
-        st.download_button(
-            label="Download CSV",
-            data=df_hits.to_csv(index=False),
-            file_name=f"initial_stage_{interval}.csv",
-            mime="text/csv",
-            key=f"download_{interval}_{ist_now}",
-        )
-
-
-live_screener_panel()
-
+    csv_data = df_res.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        label="📥 Download Breakout Signals (CSV)",
+        data=csv_data,
+        file_name=f"nse_early_breakouts_{now_ist.strftime('%Y%m%d_%H%M')}.csv",
+        mime="text/csv"
+    )
+else:
+    st.info("No stocks currently match all early-stage opening-base breakout criteria. Try relaxing `Max Prior-Close Base Range %` or `Min 5m RVOL` in the sidebar during non-breakout hours.")
