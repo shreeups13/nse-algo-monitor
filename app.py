@@ -18,7 +18,7 @@ def fetch_nse_universe(
 ) -> tuple[list[str], dict[str, dict], str]:
     """
     Downloads the latest NSE Full Bhavcopy (walking back up to 7 days for weekends/holidays)
-    and filters EQ stocks by price band and minimum turnover without a 1 Cr volume gate.
+    and filters EQ stocks by price band and minimum turnover.
     """
     headers = {
         "User-Agent": (
@@ -155,7 +155,7 @@ def analyze_stock(
         return None
     roc_val = ((cmp_val - past_close) / past_close) * 100.0
 
-    # Require ROC outside (-roc_threshold, +roc_threshold), i.e., <= -1.36 or >= +1.36
+    # Require ROC <= -roc_threshold or >= +roc_threshold
     if abs(roc_val) < roc_threshold:
         return None
 
@@ -227,7 +227,6 @@ def analyze_stock(
     room_to_demand_pct = ((cmp_val - demand_zone) / cmp_val) * 100.0
 
     move_from_base_pct = ((cmp_val - base_mid) / base_mid) * 100.0
-    vwap_dist_pct = abs((cmp_val - vwap_val) / vwap_val) * 100.0
 
     # Movement Strength Score (0 - 100)
     rvol_score = min(rvol_val / 3.0, 1.0) * 35.0
@@ -274,6 +273,7 @@ def analyze_stock(
     else:
         return None
 
+    bar_ts = str(data.index[-1])
     prev_vol_l = bhav_info.get("Prev_Vol_L") if bhav_info else None
     return {
         "Signal": signal,
@@ -294,6 +294,7 @@ def analyze_stock(
         "VWAP": round(vwap_val, 2),
         "RSI_14": round(rsi_val, 1),
         "ATR_%": round(atr_pct_val, 2),
+        "_Bar_TS": bar_ts,
     }
 
 
@@ -356,11 +357,7 @@ def run_scanner(
     if not rows:
         return pd.DataFrame(), scan_ts
 
-    df_out = (
-        pd.DataFrame(rows)
-        .sort_values(by=["Strength_Score", "RVOL"], ascending=[False, False])
-        .reset_index(drop=True)
-    )
+    df_out = pd.DataFrame(rows)
     return df_out, scan_ts
 
 
@@ -378,8 +375,11 @@ def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
 st.set_page_config(page_title="NSE 1% Scanner", layout="wide")
 st.subheader("NSE 1% Base & Zone Scanner")
 
+if "signal_first_seen" not in st.session_state:
+    st.session_state["signal_first_seen"] = {}
+
 auto_refresh = st.sidebar.checkbox("Auto-refresh every 60s", value=True)
-interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=0)
+interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=2)
 period = "6mo" if interval == "1d" else "2d"
 
 col_p1, col_p2 = st.sidebar.columns(2)
@@ -388,7 +388,7 @@ max_price = col_p2.number_input("Max Price (₹)", min_value=50.0, max_value=500
 
 min_turnover_cr = st.sidebar.number_input("Min Prev Day Turnover (₹ Cr)", min_value=0.0, max_value=1000.0, value=10.0, step=5.0)
 roc_threshold = st.sidebar.number_input("ROC Threshold (±%)", min_value=0.1, max_value=20.0, value=1.36, step=0.05)
-roc_period = st.sidebar.slider("ROC Lookback Bars", min_value=2, max_value=30, value=9)
+roc_period = st.sidebar.slider("ROC Lookback Bars", min_value=2, max_value=30, value=5)
 rvol_min = st.sidebar.slider("Min Current RVOL", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
 base_bars = st.sidebar.slider("Opening Base Candles", min_value=1, max_value=6, value=3)
 min_room_pct = st.sidebar.number_input("Min Clear Room to Zone (%)", min_value=0.5, max_value=5.0, value=1.15, step=0.1)
@@ -397,6 +397,7 @@ signal_filter = st.sidebar.radio("Signal Filter", ["All Signals", "BUY Only", "S
 
 if st.sidebar.button("Refresh Now"):
     st.cache_data.clear()
+    st.session_state["signal_first_seen"] = {}
 
 filtered_tickers, bhav_meta, universe_source = fetch_nse_universe(
     min_price=float(min_price),
@@ -435,6 +436,30 @@ def render_live_scanner():
     if df_signals.empty:
         st.info(f"Scanned {len(filtered_tickers)} stocks — none currently match all ROC (±{roc_threshold:.2f}%), breakout & zone rules.")
     else:
+        seen_map = st.session_state["signal_first_seen"]
+        active_keys = set()
+        first_seen_list = []
+
+        for _, row in df_signals.iterrows():
+            key = f"{interval}_{row['Symbol']}_{row['Signal']}"
+            active_keys.add(key)
+            if key not in seen_map:
+                seen_map[key] = last_scan_ist
+            first_seen_list.append(seen_map[key])
+
+        # Prune symbols that are no longer active so re-triggers get fresh timestamps
+        for stale_key in list(seen_map.keys()):
+            if stale_key.startswith(f"{interval}_") and stale_key not in active_keys:
+                del seen_map[stale_key]
+
+        df_signals["First_Seen_IST"] = first_seen_list
+
+        # Sort latest appearing stocks first, then by Strength_Score and RVOL
+        df_signals = df_signals.sort_values(
+            by=["First_Seen_IST", "Strength_Score", "RVOL"],
+            ascending=[False, False, False],
+        ).reset_index(drop=True)
+
         if signal_filter == "BUY Only":
             filtered = df_signals[df_signals["Signal"] == "BUY"]
         elif signal_filter == "SELL Only":
@@ -449,7 +474,7 @@ def render_live_scanner():
         m4.metric("Max |ROC %|", f"{filtered['ROC_%'].abs().max():.2f}%" if not filtered.empty else "—")
 
         display_cols = [
-            "Scanned_At_IST",
+            "First_Seen_IST",
             "Symbol",
             "Signal",
             "Strength",
@@ -481,3 +506,4 @@ def render_live_scanner():
 
 
 render_live_scanner()
+
