@@ -12,7 +12,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 @st.cache_data(ttl=21600, show_spinner="Fetching previous-day NSE Bhavcopy (> 1 Cr volume filter)...")
 def fetch_high_vol_nse_universe(
-    min_prev_vol: int = 10_000_000,
+    min_prev_vol: int = 10_000_00,
     min_price: float = 30.0,
     max_price: float = 700.0,
     min_turnover_cr: float = 0.0,
