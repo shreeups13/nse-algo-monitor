@@ -16,10 +16,7 @@ def fetch_nse_universe(
     max_price: float = 700.0,
     min_turnover_cr: float = 10.0,
 ) -> tuple[list[str], dict[str, dict], str]:
-    """
-    Downloads the latest NSE Full Bhavcopy (walking back up to 7 days for weekends/holidays)
-    and filters EQ stocks by price band and minimum turnover.
-    """
+    """Downloads latest NSE Full Bhavcopy and filters EQ stocks by price band and turnover."""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -49,7 +46,6 @@ def fetch_nse_universe(
             if "SERIES" in df.columns:
                 df = df[df["SERIES"] == "EQ"]
 
-            df["TTL_TRD_QNTY"] = pd.to_numeric(df["TTL_TRD_QNTY"], errors="coerce")
             df["CLOSE_PRICE"] = pd.to_numeric(df["CLOSE_PRICE"], errors="coerce")
             df["TURNOVER_CR"] = pd.to_numeric(df.get("TURNOVER_LACS", 0), errors="coerce") / 100.0
 
@@ -69,7 +65,6 @@ def fetch_nse_universe(
                 yf_sym = f"{sym}.NS"
                 tickers.append(yf_sym)
                 meta_map[sym] = {
-                    "Prev_Vol_L": round(float(row["TTL_TRD_QNTY"]) / 1e5, 2) if pd.notna(row["TTL_TRD_QNTY"]) else None,
                     "Prev_Close": round(float(row["CLOSE_PRICE"]), 2),
                     "Turnover_Cr": round(float(row["TURNOVER_CR"]), 1),
                 }
@@ -94,7 +89,7 @@ def fetch_nse_universe(
     return [], {}, "Failed to fetch NSE universe"
 
 
-def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback: int = 35) -> tuple[float, float]:
+def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback: int = 40) -> tuple[float, float]:
     recent = df.tail(lookback)
     if len(recent) < 5:
         return np.nan, np.nan
@@ -102,11 +97,8 @@ def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback:
     highs = recent["High"].to_numpy()
     lows = recent["Low"].to_numpy()
 
-    swing_high_mask = (highs[1:-1] >= highs[:-2]) & (highs[1:-1] >= highs[2:])
-    swing_low_mask = (lows[1:-1] <= lows[:-2]) & (lows[1:-1] <= lows[2:])
-
-    swing_highs = highs[1:-1][swing_high_mask]
-    swing_lows = lows[1:-1][swing_low_mask]
+    swing_highs = highs[1:-1][(highs[1:-1] >= highs[:-2]) & (highs[1:-1] >= highs[2:])]
+    swing_lows = lows[1:-1][(lows[1:-1] <= lows[:-2]) & (lows[1:-1] <= lows[2:])]
 
     above = swing_highs[swing_highs > current_price]
     below = swing_lows[swing_lows < current_price]
@@ -116,9 +108,9 @@ def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback:
 
     rng = float(highs.max() - lows.min())
     if supply <= current_price:
-        supply = current_price + max(rng, current_price * 0.015)
+        supply = current_price + max(rng, current_price * 0.018)
     if demand >= current_price:
-        demand = current_price - max(rng, current_price * 0.015)
+        demand = current_price - max(rng, current_price * 0.018)
 
     return demand, supply
 
@@ -131,16 +123,17 @@ def analyze_stock(
     rvol_min: float,
     roc_threshold: float,
     roc_period: int,
+    min_day_move_pct: float,
+    max_day_move_pct: float,
     atr_pct_min: float,
     base_bars: int,
     min_room_pct: float,
-    bhav_info: dict | None = None,
 ) -> dict | None:
     if df is None or df.empty or "Close" not in df.columns:
         return None
 
     data = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-    min_bars = max(22, roc_period + 2)
+    min_bars = max(25, roc_period + 5)
     if len(data) < min_bars:
         return None
 
@@ -149,53 +142,81 @@ def analyze_stock(
     if not (min_price <= cmp_val <= max_price):
         return None
 
-    # Rate of Change (ROC %) over roc_period bars
+    # Short-burst ROC (captures active acceleration right now)
     past_close = float(data["Close"].iloc[-1 - roc_period])
     if past_close <= 0 or np.isnan(past_close):
         return None
     roc_val = ((cmp_val - past_close) / past_close) * 100.0
-
-    # Require ROC <= -roc_threshold or >= +roc_threshold
     if abs(roc_val) < roc_threshold:
         return None
 
-    # Fast RVOL check
-    vol_val = float(latest["Volume"])
-    avg_vol_20 = float(data["Volume"].iloc[-21:-1].mean())
-    if not avg_vol_20 or np.isnan(avg_vol_20):
-        return None
-    rvol_val = vol_val / avg_vol_20
-    if rvol_val < rvol_min:
-        return None
-
-    # Baseline & Opening Base
+    # Session & Time-of-Day Adjusted RVOL
     typical_price = (data["High"] + data["Low"] + data["Close"]) / 3.0
-    if interval == "1d":
-        rolling_pv = (typical_price * data["Volume"]).rolling(20).sum()
-        rolling_v = data["Volume"].rolling(20).sum().replace(0, np.nan)
-        vwap_val = float((rolling_pv / rolling_v).iloc[-1])
-        base_slice = data.iloc[-2:-1]
-    elif isinstance(data.index, pd.DatetimeIndex):
+    if interval != "1d" and isinstance(data.index, pd.DatetimeIndex):
         ist_idx = data.index.tz_convert(IST) if data.index.tz is not None else data.index.tz_localize(IST)
         session_dates = ist_idx.date
         latest_date = session_dates[-1]
-        today_df = data[session_dates == latest_date]
+        today_mask = session_dates == latest_date
+        today_df = data[today_mask]
+        if len(today_df) < max(2, base_bars):
+            return None
+
+        day_open = float(today_df["Open"].iloc[0])
+        prev_days_df = data[~today_mask]
+        prev_day_close = float(prev_days_df["Close"].iloc[-1]) if not prev_days_df.empty else day_open
+        day_move_pct = ((cmp_val - prev_day_close) / prev_day_close) * 100.0
+
+        # Cumulative volume up to current bar vs prior days up to same bar count
+        bars_elapsed = len(today_df)
+        today_cum_vol = float(today_df["Volume"].sum())
+        prior_cum_vols = [
+            float(grp["Volume"].iloc[:bars_elapsed].sum())
+            for _, grp in prev_days_df.groupby(ist_idx[~today_mask].date)
+            if len(grp) >= min(bars_elapsed, 3)
+        ]
+        if prior_cum_vols and np.mean(prior_cum_vols) > 0:
+            tod_rvol = today_cum_vol / float(np.mean(prior_cum_vols))
+        else:
+            avg_bar_vol = float(data["Volume"].iloc[-21:-1].mean())
+            tod_rvol = (float(latest["Volume"]) / avg_bar_vol) if avg_bar_vol > 0 else 0.0
+
+        # Current bar spike RVOL
+        avg_bar_vol = float(data["Volume"].iloc[-21:-1].mean())
+        bar_rvol = (float(latest["Volume"]) / avg_bar_vol) if avg_bar_vol > 0 else 0.0
+        rvol_val = max(tod_rvol, bar_rvol)
 
         pv = typical_price * data["Volume"]
         vwap_val = float(
             (pv.groupby(session_dates).cumsum() / data["Volume"].groupby(session_dates).cumsum().replace(0, np.nan)).iloc[-1]
         )
-        base_slice = today_df.iloc[: min(base_bars, len(today_df))]
+        base_slice = today_df.iloc[:base_bars]
     else:
-        vwap_val = float(((typical_price * data["Volume"]).cumsum() / data["Volume"].cumsum().replace(0, np.nan)).iloc[-1])
+        # 1d fallback: normalize today's partial volume by fraction of NSE session elapsed (09:15 - 15:30 = 375 mins)
+        now_ist = datetime.now(IST)
+        mins_open = max(15, min(375, (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)))
+        session_frac = (mins_open / 375.0) if (9 <= now_ist.hour <= 15 and now_ist.weekday() < 5) else 1.0
+        avg_vol_20 = float(data["Volume"].iloc[-21:-1].mean())
+        rvol_val = (float(latest["Volume"]) / session_frac) / avg_vol_20 if avg_vol_20 > 0 else 0.0
+
+        prev_day_close = float(data["Close"].iloc[-2])
+        day_move_pct = ((cmp_val - prev_day_close) / prev_day_close) * 100.0
+        rolling_pv = (typical_price * data["Volume"]).rolling(20).sum()
+        rolling_v = data["Volume"].rolling(20).sum().replace(0, np.nan)
+        vwap_val = float((rolling_pv / rolling_v).iloc[-1])
         base_slice = data.iloc[-2:-1]
 
-    if np.isnan(vwap_val) or base_slice.empty:
+    # Filter out dead stocks (< min_day_move_pct) AND already-exhausted stocks (> max_day_move_pct)
+    if not (min_day_move_pct <= abs(day_move_pct) <= max_day_move_pct):
+        return None
+    if rvol_val < rvol_min or np.isnan(vwap_val) or base_slice.empty:
         return None
 
     base_high = float(base_slice["High"].max())
     base_low = float(base_slice["Low"].min())
-    base_mid = (base_high + base_low) / 2.0
+
+    # Candle Close Strength (CLV): ensures latest candle is closing near its high (BUY) or low (SELL)
+    bar_range = float(latest["High"] - latest["Low"])
+    clv = ((cmp_val - float(latest["Low"])) / bar_range) if bar_range > 0 else 0.5
 
     # RSI (14)
     delta = data["Close"].diff()
@@ -221,17 +242,14 @@ def analyze_stock(
     if np.isnan(rsi_val) or np.isnan(atr_pct_val) or atr_pct_val < effective_atr_min:
         return None
 
-    prev = data.iloc[-2]
-    demand_zone, supply_zone = detect_demand_supply_zones(data.iloc[:-1], cmp_val, lookback=35)
+    demand_zone, supply_zone = detect_demand_supply_zones(data.iloc[:-1], cmp_val, lookback=40)
     room_to_supply_pct = ((supply_zone - cmp_val) / cmp_val) * 100.0
     room_to_demand_pct = ((cmp_val - demand_zone) / cmp_val) * 100.0
 
-    move_from_base_pct = ((cmp_val - base_mid) / base_mid) * 100.0
-
-    # Movement Strength Score (0 - 100)
+    # Impulse Velocity Score (0 - 100): prioritizes live acceleration + RVOL
     rvol_score = min(rvol_val / 3.0, 1.0) * 35.0
-    roc_score = min(abs(roc_val) / (roc_threshold * 2.0), 1.0) * 35.0
-    atr_score = min(atr_pct_val / (effective_atr_min * 2.5), 1.0) * 30.0
+    roc_score = min(abs(roc_val) / (roc_threshold * 2.0), 1.0) * 40.0
+    atr_score = min(atr_pct_val / (effective_atr_min * 2.5), 1.0) * 25.0
     strength_score = round(rvol_score + roc_score + atr_score, 1)
 
     if strength_score >= 70:
@@ -243,18 +261,20 @@ def analyze_stock(
 
     is_buy = (
         (roc_val >= roc_threshold)
+        and (day_move_pct >= min_day_move_pct)
         and (cmp_val > vwap_val)
         and (cmp_val > base_high)
-        and (cmp_val > float(prev["High"]))
-        and (55.0 <= rsi_val <= 75.0)
+        and (clv >= 0.60)
+        and (52.0 <= rsi_val <= 70.0)
         and (room_to_supply_pct >= min_room_pct)
     )
     is_sell = (
         (roc_val <= -roc_threshold)
+        and (day_move_pct <= -min_day_move_pct)
         and (cmp_val < vwap_val)
         and (cmp_val < base_low)
-        and (cmp_val < float(prev["Low"]))
-        and (25.0 <= rsi_val <= 45.0)
+        and (clv <= 0.40)
+        and (30.0 <= rsi_val <= 48.0)
         and (room_to_demand_pct >= min_room_pct)
     )
 
@@ -262,28 +282,26 @@ def analyze_stock(
         signal = "BUY"
         entry = base_high
         target_1pct = cmp_val * 1.0115
-        stop_loss = max(demand_zone, cmp_val - atr_val)
+        stop_loss = max(demand_zone, cmp_val - atr_val * 1.2)
         room_pct = room_to_supply_pct
     elif is_sell:
         signal = "SELL"
         entry = base_low
         target_1pct = cmp_val * 0.9885
-        stop_loss = min(supply_zone, cmp_val + atr_val)
+        stop_loss = min(supply_zone, cmp_val + atr_val * 1.2)
         room_pct = room_to_demand_pct
     else:
         return None
 
-    prev_vol_l = bhav_info.get("Prev_Vol_L") if bhav_info else None
     return {
         "Signal": signal,
         "Strength": strength_label,
         "Strength_Score": strength_score,
         "CMP": round(cmp_val, 2),
+        "Day_Move_%": round(day_move_pct, 2),
         "ROC_%": round(roc_val, 2),
-        "Prev_Vol_L": prev_vol_l if prev_vol_l is not None else "—",
         "RVOL": round(rvol_val, 2),
         "Base_Range": f"{round(base_low, 2)} - {round(base_high, 2)}",
-        "Move_vs_Base_%": round(move_from_base_pct, 2),
         "Entry_Trigger": round(entry, 2),
         "Target_1%": round(target_1pct, 2),
         "Stop_Loss": round(stop_loss, 2),
@@ -299,7 +317,6 @@ def analyze_stock(
 @st.cache_data(ttl=55, show_spinner=False)
 def run_scanner(
     tickers: tuple[str, ...],
-    meta_map: dict[str, dict],
     interval: str,
     period: str,
     min_price: float,
@@ -307,6 +324,8 @@ def run_scanner(
     rvol_min: float,
     roc_threshold: float,
     roc_period: int,
+    min_day_move_pct: float,
+    max_day_move_pct: float,
     atr_pct_min: float,
     base_bars: int,
     min_room_pct: float,
@@ -342,10 +361,11 @@ def run_scanner(
                     rvol_min=rvol_min,
                     roc_threshold=roc_threshold,
                     roc_period=roc_period,
+                    min_day_move_pct=min_day_move_pct,
+                    max_day_move_pct=max_day_move_pct,
                     atr_pct_min=atr_pct_min,
                     base_bars=base_bars,
                     min_room_pct=min_room_pct,
-                    bhav_info=meta_map.get(sym),
                 )
                 if res is not None:
                     rows.append({"Scanned_At_IST": scan_ts, "Symbol": sym, **res})
@@ -381,9 +401,9 @@ def style_entry_column(df: pd.DataFrame):
     return df.style.apply(highlight_entry, subset=["Entry_Trigger"]).format(
         {
             "CMP": "{:.2f}",
+            "Day_Move_%": "{:.2f}",
             "ROC_%": "{:.2f}",
             "RVOL": "{:.2f}",
-            "Move_vs_Base_%": "{:.2f}",
             "Entry_Trigger": "{:.2f}",
             "Target_1%": "{:.2f}",
             "Stop_Loss": "{:.2f}",
@@ -408,30 +428,35 @@ def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
         return df.to_csv(index=False).encode("utf-8"), f"nse_1pct_setups_{ts}.csv", "text/csv"
 
 
-st.set_page_config(page_title="NSE 1% Scanner", layout="wide")
-st.subheader("NSE 1% Base & Zone Scanner")
+st.set_page_config(page_title="NSE Live Moving Stock Scanner", layout="wide")
+st.subheader("NSE Live Moving Stock Scanner (±1% Momentum Engine)")
 
 auto_refresh = st.sidebar.checkbox("Auto-refresh every 60s", value=True)
-interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=2)
-period = "6mo" if interval == "1d" else "2d"
+interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=0)
+period = "6mo" if interval == "1d" else "5d"
 
 col_p1, col_p2 = st.sidebar.columns(2)
 min_price = col_p1.number_input("Min Price (₹)", min_value=1.0, max_value=10000.0, value=30.0, step=10.0)
 max_price = col_p2.number_input("Max Price (₹)", min_value=50.0, max_value=50000.0, value=700.0, step=50.0)
 
-min_turnover_cr = st.sidebar.number_input("Min Prev Day Turnover (₹ Cr)", min_value=0.0, max_value=1000.0, value=10.0, step=5.0)
-roc_threshold = st.sidebar.number_input("ROC Threshold (±%)", min_value=0.1, max_value=20.0, value=1.36, step=0.05)
-roc_period = st.sidebar.slider("ROC Lookback Bars", min_value=2, max_value=30, value=5)
-rvol_min = st.sidebar.slider("Min Current RVOL", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
+min_turnover_cr = st.sidebar.number_input("Min Prev Day Turnover (₹ Cr)", min_value=0.0, max_value=1000.0, value=15.0, step=5.0)
+
+col_m1, col_m2 = st.sidebar.columns(2)
+min_day_move_pct = col_m1.number_input("Min Day Move (%)", min_value=0.1, max_value=10.0, value=0.50, step=0.1)
+max_day_move_pct = col_m2.number_input("Max Day Move (%)", min_value=1.0, max_value=20.0, value=3.50, step=0.25)
+
+roc_threshold = st.sidebar.number_input("Burst ROC Threshold (±%)", min_value=0.1, max_value=15.0, value=0.55, step=0.05)
+roc_period = st.sidebar.slider("ROC Lookback Bars", min_value=2, max_value=20, value=4)
+rvol_min = st.sidebar.slider("Min Time-Adjusted RVOL", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
 base_bars = st.sidebar.slider("Opening Base Candles", min_value=1, max_value=6, value=3)
-min_room_pct = st.sidebar.number_input("Min Clear Room to Zone (%)", min_value=0.5, max_value=5.0, value=1.15, step=0.1)
-atr_pct_min = st.sidebar.number_input("Min ATR %", min_value=0.1, max_value=10.0, value=0.4, step=0.1)
+min_room_pct = st.sidebar.number_input("Min Clear Room to Zone (%)", min_value=0.5, max_value=5.0, value=1.35, step=0.1)
+atr_pct_min = st.sidebar.number_input("Min ATR %", min_value=0.1, max_value=10.0, value=0.35, step=0.05)
 signal_filter = st.sidebar.radio("Signal Filter", ["All Signals", "BUY Only", "SELL Only"], index=0)
 
 if st.sidebar.button("Refresh Now"):
     st.cache_data.clear()
 
-filtered_tickers, bhav_meta, universe_source = fetch_nse_universe(
+filtered_tickers, _, universe_source = fetch_nse_universe(
     min_price=float(min_price),
     max_price=float(max_price),
     min_turnover_cr=float(min_turnover_cr),
@@ -446,7 +471,6 @@ def render_live_scanner():
 
     df_signals, last_scan_ist = run_scanner(
         tickers=tuple(filtered_tickers),
-        meta_map=bhav_meta,
         interval=interval,
         period=period,
         min_price=float(min_price),
@@ -454,6 +478,8 @@ def render_live_scanner():
         rvol_min=float(rvol_min),
         roc_threshold=float(roc_threshold),
         roc_period=int(roc_period),
+        min_day_move_pct=float(min_day_move_pct),
+        max_day_move_pct=float(max_day_move_pct),
         atr_pct_min=float(atr_pct_min),
         base_bars=int(base_bars),
         min_room_pct=float(min_room_pct),
@@ -461,12 +487,15 @@ def render_live_scanner():
 
     status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
     st.caption(
-        f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | ROC: **±{roc_threshold:.2f}%** ({roc_period} bars) | "
-        f"Status: **{status_label}** | Universe: **{universe_source}**"
+        f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | Day Move Window: **±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}%** | "
+        f"Burst ROC({roc_period}): **±{roc_threshold:.2f}%** | Status: **{status_label}** | Universe: **{universe_source}**"
     )
 
     if df_signals.empty:
-        st.info(f"Scanned {len(filtered_tickers)} stocks — none currently match all ROC (±{roc_threshold:.2f}%), breakout & zone rules.")
+        st.info(
+            f"Scanned {len(filtered_tickers)} stocks — none are currently breaking out inside the "
+            f"±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}% expansion window."
+        )
     else:
         if signal_filter == "BUY Only":
             filtered = df_signals[df_signals["Signal"] == "BUY"].reset_index(drop=True)
@@ -476,10 +505,10 @@ def render_live_scanner():
             filtered = df_signals.reset_index(drop=True)
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Active Setups", len(filtered))
+        m1.metric("Active Movers", len(filtered))
         m2.metric("BUY / SELL", f"{(filtered['Signal'] == 'BUY').sum()} / {(filtered['Signal'] == 'SELL').sum()}")
         m3.metric("Top Strength", f"{filtered['Strength_Score'].max():.1f}/100" if not filtered.empty else "—")
-        m4.metric("Max |ROC %|", f"{filtered['ROC_%'].abs().max():.2f}%" if not filtered.empty else "—")
+        m4.metric("Top Time-RVOL", f"{filtered['RVOL'].max():.2f}x" if not filtered.empty else "—")
 
         display_cols = [
             "Scanned_At_IST",
@@ -487,10 +516,10 @@ def render_live_scanner():
             "Signal",
             "Strength",
             "CMP",
+            "Day_Move_%",
             "ROC_%",
             "RVOL",
             "Base_Range",
-            "Move_vs_Base_%",
             "Entry_Trigger",
             "Target_1%",
             "Stop_Loss",
@@ -507,7 +536,7 @@ def render_live_scanner():
         if not view_df.empty:
             file_bytes, file_name, mime_type = build_download_payload(view_df)
             st.download_button(
-                label=f"Download Setups ({file_name.split('.')[-1].upper()})",
+                label=f"Download Movers ({file_name.split('.')[-1].upper()})",
                 data=file_bytes,
                 file_name=file_name,
                 mime=mime_type,
