@@ -1,5 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO, StringIO
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -11,38 +10,81 @@ import yfinance as yf
 IST = ZoneInfo("Asia/Kolkata")
 
 
-@st.cache_data(ttl=86400, show_spinner="Fetching NSE equity symbol list...")
-def fetch_nse_symbols() -> tuple[list[str], str]:
+@st.cache_data(ttl=21600, show_spinner="Fetching previous-day NSE Bhavcopy (> 1 Cr volume filter)...")
+def fetch_high_vol_nse_universe(
+    min_prev_vol: int = 10_000_000,
+    min_price: float = 30.0,
+    max_price: float = 700.0,
+    min_turnover_cr: float = 0.0,
+) -> tuple[list[str], dict[str, dict], str]:
+    """
+    Downloads the latest NSE Full Bhavcopy (walking back up to 7 days for weekends/holidays)
+    and pre-filters EQ stocks with previous-day volume > min_prev_vol (default 1 Crore).
+    """
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         ),
         "Accept": "text/csv,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Referer": "https://www.nseindia.com/market-data/securities-available-for-trading",
+        "Referer": "https://www.nseindia.com/all-reports",
     }
 
-    try:
-        session = requests.Session()
-        session.get("https://www.nseindia.com", headers=headers, timeout=6)
-        resp = session.get(
-            "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
-            headers=headers,
-            timeout=10,
-        )
-        if resp.status_code == 200 and "SYMBOL" in resp.text:
-            df_eq = pd.read_csv(StringIO(resp.text))
-            df_eq.columns = [c.strip().upper() for c in df_eq.columns]
-            if "SERIES" in df_eq.columns:
-                df_eq = df_eq[df_eq["SERIES"].astype(str).str.strip() == "EQ"]
-            syms = sorted(
-                {f"{str(s).strip()}.NS" for s in df_eq["SYMBOL"].dropna() if str(s).strip()}
-            )
-            if len(syms) > 500:
-                return syms, f"NSE All-Equity ({len(syms)} stocks)"
-    except Exception:
-        pass
+    now_ist = datetime.now(IST)
+    # Start from yesterday so we always inspect completed previous trading day EOD data
+    for days_back in range(1, 8):
+        dt = now_ist - timedelta(days=days_back)
+        if dt.weekday() >= 5:  # Skip Saturday/Sunday
+            continue
+        ddmmyyyy = dt.strftime("%d%m%Y")
+        url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
+        try:
+            resp = requests.get(url, headers=headers, timeout=10)
+            if resp.status_code != 200 or "SYMBOL" not in resp.text:
+                continue
 
+            df = pd.read_csv(StringIO(resp.text))
+            df.columns = [c.strip().upper() for c in df.columns]
+            for col in df.select_dtypes(include="object").columns:
+                df[col] = df[col].astype(str).str.strip()
+
+            if "SERIES" in df.columns:
+                df = df[df["SERIES"] == "EQ"]
+
+            df["TTL_TRD_QNTY"] = pd.to_numeric(df["TTL_TRD_QNTY"], errors="coerce")
+            df["CLOSE_PRICE"] = pd.to_numeric(df["CLOSE_PRICE"], errors="coerce")
+            df["TURNOVER_CR"] = pd.to_numeric(df.get("TURNOVER_LACS", 0), errors="coerce") / 100.0
+            df["DELIV_PER"] = pd.to_numeric(df.get("DELIV_PER", np.nan), errors="coerce")
+
+            # Pre-filter: Prev Day Volume >= 1 Crore, Price Band, and Optional Turnover
+            filtered = df[
+                (df["TTL_TRD_QNTY"] >= min_prev_vol)
+                & (df["CLOSE_PRICE"].between(min_price * 0.9, max_price * 1.1))
+                & (df["TURNOVER_CR"] >= min_turnover_cr)
+            ].copy()
+
+            bhav_date = df["DATE1"].iloc[0] if "DATE1" in df.columns and not df.empty else dt.strftime("%d-%b-%Y")
+            meta_map: dict[str, dict] = {}
+            tickers: list[str] = []
+
+            for _, row in filtered.iterrows():
+                sym = row["SYMBOL"]
+                if not sym or sym == "NAN":
+                    continue
+                yf_sym = f"{sym}.NS"
+                tickers.append(yf_sym)
+                meta_map[sym] = {
+                    "Prev_Vol_Cr": round(float(row["TTL_TRD_QNTY"]) / 1e7, 2),
+                    "Prev_Close": round(float(row["CLOSE_PRICE"]), 2),
+                    "Turnover_Cr": round(float(row["TURNOVER_CR"]), 1),
+                    "Deliv_%": round(float(row["DELIV_PER"]), 1) if pd.notna(row["DELIV_PER"]) else None,
+                }
+
+            return sorted(set(tickers)), meta_map, f"Bhavcopy {bhav_date} ({len(tickers)} stocks >= {min_prev_vol/1e7:.2f} Cr vol)"
+        except Exception:
+            continue
+
+    # Fallback if nsearchives is unreachable from cloud IP: Nifty Total Market + 1d volume check
     try:
         resp_tm = requests.get(
             "https://www.niftyindices.com/IndexConstituent/ind_niftytotalmarket_list.csv",
@@ -51,15 +93,12 @@ def fetch_nse_symbols() -> tuple[list[str], str]:
         )
         if resp_tm.status_code == 200 and "Symbol" in resp_tm.text:
             df_tm = pd.read_csv(StringIO(resp_tm.text))
-            syms = sorted(
-                {f"{str(s).strip()}.NS" for s in df_tm["Symbol"].dropna() if str(s).strip()}
-            )
-            if syms:
-                return syms, f"Nifty Total Market ({len(syms)} stocks)"
+            syms = sorted({f"{str(s).strip()}.NS" for s in df_tm["Symbol"].dropna() if str(s).strip()})
+            return syms, {}, f"Nifty Total Market Fallback ({len(syms)} stocks — volume checked via yfinance)"
     except Exception:
         pass
 
-    return [], "Symbol fetch failed"
+    return [], {}, "Failed to fetch NSE Bhavcopy"
 
 
 def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback: int = 35) -> tuple[float, float]:
@@ -70,11 +109,8 @@ def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback:
     highs = recent["High"].to_numpy()
     lows = recent["Low"].to_numpy()
 
-    swing_high_mask = (highs[1:-1] >= highs[:-2]) & (highs[1:-1] >= highs[2:])
-    swing_low_mask = (lows[1:-1] <= lows[:-2]) & (lows[1:-1] <= lows[2:])
-
-    swing_highs = highs[1:-1][swing_high_mask]
-    swing_lows = lows[1:-1][swing_low_mask]
+    swing_highs = highs[1:-1][(highs[1:-1] >= highs[:-2]) & (highs[1:-1] >= highs[2:])]
+    swing_lows = lows[1:-1][(lows[1:-1] <= lows[:-2]) & (lows[1:-1] <= lows[2:])]
 
     above = swing_highs[swing_highs > current_price]
     below = swing_lows[swing_lows < current_price]
@@ -91,16 +127,17 @@ def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback:
     return demand, supply
 
 
-def analyze_high_volume_stock(
+def analyze_stock(
     df: pd.DataFrame,
     interval: str,
     min_price: float,
     max_price: float,
-    min_vol: int,
+    min_prev_vol: int,
     rvol_min: float,
     atr_pct_min: float,
     base_bars: int,
     min_room_pct: float,
+    bhav_info: dict | None = None,
 ) -> dict | None:
     if df is None or df.empty or "Close" not in df.columns:
         return None
@@ -111,13 +148,22 @@ def analyze_high_volume_stock(
 
     latest = data.iloc[-1]
     cmp_val = float(latest["Close"])
-    vol_val = float(latest["Volume"])
-
-    # Fast early exits on price and raw volume before heavy indicator math
-    if not (min_price <= cmp_val <= max_price) or vol_val < min_vol:
+    if not (min_price <= cmp_val <= max_price):
         return None
 
-    # Fast RVOL check first
+    # Verify previous-day volume > 1 Cr even when running on fallback list
+    prev_vol_cr = bhav_info.get("Prev_Vol_Cr") if bhav_info else None
+    if prev_vol_cr is None and isinstance(data.index, pd.DatetimeIndex):
+        ist_idx_chk = data.index.tz_convert(IST) if data.index.tz is not None else data.index.tz_localize(IST)
+        daily_vols = data["Volume"].groupby(ist_idx_chk.date).sum()
+        if len(daily_vols) >= 2:
+            prev_day_vol = float(daily_vols.iloc[-2])
+            if prev_day_vol < min_prev_vol:
+                return None
+            prev_vol_cr = round(prev_day_vol / 1e7, 2)
+
+    # Fast RVOL check before computing remaining indicators
+    vol_val = float(latest["Volume"])
     avg_vol_20 = float(data["Volume"].iloc[-21:-1].mean())
     if not avg_vol_20 or np.isnan(avg_vol_20):
         return None
@@ -125,7 +171,7 @@ def analyze_high_volume_stock(
     if rvol_val < rvol_min:
         return None
 
-    # Session VWAP & Base
+    # Baseline & Opening Base
     typical_price = (data["High"] + data["Low"] + data["Close"]) / 3.0
     if interval == "1d":
         rolling_pv = (typical_price * data["Volume"]).rolling(20).sum()
@@ -139,9 +185,7 @@ def analyze_high_volume_stock(
         today_df = data[session_dates == latest_date]
 
         pv = typical_price * data["Volume"]
-        cum_pv = pv.groupby(session_dates).cumsum()
-        cum_vol = data["Volume"].groupby(session_dates).cumsum().replace(0, np.nan)
-        vwap_val = float((cum_pv / cum_vol).iloc[-1])
+        vwap_val = float((pv.groupby(session_dates).cumsum() / data["Volume"].groupby(session_dates).cumsum().replace(0, np.nan)).iloc[-1])
         base_slice = today_df.iloc[: min(base_bars, len(today_df))]
     else:
         vwap_val = float(((typical_price * data["Volume"]).cumsum() / data["Volume"].cumsum().replace(0, np.nan)).iloc[-1])
@@ -234,7 +278,7 @@ def analyze_high_volume_stock(
         "Strength": strength_label,
         "Strength_Score": strength_score,
         "CMP": round(cmp_val, 2),
-        "Volume": int(vol_val),
+        "Prev_Vol_Cr": prev_vol_cr if prev_vol_cr is not None else "—",
         "RVOL": round(rvol_val, 2),
         "Base_Range": f"{round(base_low, 2)} - {round(base_high, 2)}",
         "Move_vs_Base_%": round(move_from_base_pct, 2),
@@ -250,105 +294,66 @@ def analyze_high_volume_stock(
     }
 
 
-def _fetch_and_scan_batch(
-    batch: list[str],
-    interval: str,
-    period: str,
-    min_price: float,
-    max_price: float,
-    min_vol: int,
-    rvol_min: float,
-    atr_pct_min: float,
-    base_bars: int,
-    min_room_pct: float,
-    scan_ts: str,
-) -> list[dict]:
-    batch_rows: list[dict] = []
-    raw = yf.download(
-        tickers=batch,
-        interval=interval,
-        period=period,
-        group_by="ticker",
-        threads=True,
-        progress=False,
-        auto_adjust=True,
-    )
-    if raw.empty:
-        return batch_rows
-
-    is_multi = isinstance(raw.columns, pd.MultiIndex)
-    for ticker in batch:
-        try:
-            df_t = raw[ticker] if is_multi else raw
-            res = analyze_high_volume_stock(
-                df_t,
-                interval=interval,
-                min_price=min_price,
-                max_price=max_price,
-                min_vol=min_vol,
-                rvol_min=rvol_min,
-                atr_pct_min=atr_pct_min,
-                base_bars=base_bars,
-                min_room_pct=min_room_pct,
-            )
-            if res is not None:
-                batch_rows.append({"Scanned_At_IST": scan_ts, "Symbol": ticker.replace(".NS", ""), **res})
-        except Exception:
-            continue
-    return batch_rows
-
-
 @st.cache_data(ttl=55, show_spinner=False)
-def run_fast_scanner(
+def run_scanner(
     tickers: tuple[str, ...],
+    meta_map: dict[str, dict],
     interval: str,
     period: str,
     min_price: float,
     max_price: float,
-    min_vol: int,
+    min_prev_vol: int,
     rvol_min: float,
     atr_pct_min: float,
     base_bars: int,
     min_room_pct: float,
-    batch_size: int = 200,
+    batch_size: int = 120,
 ) -> tuple[pd.DataFrame, str]:
     scan_ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
-    batches = [list(tickers[i : i + batch_size]) for i in range(0, len(tickers), batch_size)]
-    all_rows: list[dict] = []
+    rows = []
 
-    progress = st.progress(0, text="Scanning high-volume NSE stocks...")
-    completed = 0
+    for i in range(0, len(tickers), batch_size):
+        batch = list(tickers[i : i + batch_size])
+        raw = yf.download(
+            tickers=batch,
+            interval=interval,
+            period=period,
+            group_by="ticker",
+            threads=True,
+            progress=False,
+            auto_adjust=True,
+        )
+        if raw.empty:
+            continue
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [
-            pool.submit(
-                _fetch_and_scan_batch,
-                b,
-                interval,
-                period,
-                min_price,
-                max_price,
-                min_vol,
-                rvol_min,
-                atr_pct_min,
-                base_bars,
-                min_room_pct,
-                scan_ts,
-            )
-            for b in batches
-        ]
-        for fut in as_completed(futures):
-            completed += 1
-            progress.progress(completed / max(1, len(batches)), text=f"Completed {completed}/{len(batches)} batches...")
-            all_rows.extend(fut.result())
+        is_multi = isinstance(raw.columns, pd.MultiIndex)
+        for ticker in batch:
+            try:
+                sym = ticker.replace(".NS", "")
+                df_t = raw[ticker] if is_multi else raw
+                res = analyze_stock(
+                    df_t,
+                    interval=interval,
+                    min_price=min_price,
+                    max_price=max_price,
+                    min_prev_vol=min_prev_vol,
+                    rvol_min=rvol_min,
+                    atr_pct_min=atr_pct_min,
+                    base_bars=base_bars,
+                    min_room_pct=min_room_pct,
+                    bhav_info=meta_map.get(sym),
+                )
+                if res is not None:
+                    rows.append({"Scanned_At_IST": scan_ts, "Symbol": sym, **res})
+            except Exception:
+                continue
 
-    progress.empty()
-    if not all_rows:
+    if not rows:
         return pd.DataFrame(), scan_ts
 
     df_out = (
-        pd.DataFrame(all_rows)
-        .sort_values(by=["Strength_Score", "RVOL", "Volume"], ascending=[False, False, False])
+        pd.DataFrame(rows)
+        .sort_values(by=["Strength_Score", "RVOL"], ascending=[False, False])
         .reset_index(drop=True)
     )
     return df_out, scan_ts
@@ -368,8 +373,6 @@ def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
 st.set_page_config(page_title="NSE 1% Scanner", layout="wide")
 st.subheader("NSE 1% Base & Zone Scanner")
 
-all_nse_tickers, universe_source = fetch_nse_symbols()
-
 auto_refresh = st.sidebar.checkbox("Auto-refresh every 60s", value=True)
 interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=0)
 period = "6mo" if interval == "1d" else "2d"
@@ -378,8 +381,11 @@ col_p1, col_p2 = st.sidebar.columns(2)
 min_price = col_p1.number_input("Min Price (₹)", min_value=1.0, max_value=10000.0, value=30.0, step=10.0)
 max_price = col_p2.number_input("Max Price (₹)", min_value=50.0, max_value=50000.0, value=700.0, step=50.0)
 
-min_vol = st.sidebar.number_input("Min Latest Bar Volume", min_value=0, max_value=10_000_000, value=50_000, step=10_000)
-rvol_min = st.sidebar.slider("Min RVOL", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
+min_prev_vol_cr = st.sidebar.number_input("Min Prev Day Volume (Crore)", min_value=0.1, max_value=50.0, value=1.0, step=0.25)
+min_turnover_cr = st.sidebar.number_input("Min Prev Day Turnover (₹ Cr)", min_value=0.0, max_value=1000.0, value=25.0, step=5.0)
+min_prev_vol = int(min_prev_vol_cr * 10_000_000)
+
+rvol_min = st.sidebar.slider("Min Current RVOL", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
 base_bars = st.sidebar.slider("Opening Base Candles", min_value=1, max_value=6, value=3)
 min_room_pct = st.sidebar.number_input("Min Clear Room to Zone (%)", min_value=0.5, max_value=5.0, value=1.15, step=0.1)
 atr_pct_min = st.sidebar.number_input("Min ATR %", min_value=0.1, max_value=10.0, value=0.4, step=0.1)
@@ -388,20 +394,28 @@ signal_filter = st.sidebar.radio("Signal Filter", ["All Signals", "BUY Only", "S
 if st.sidebar.button("Refresh Now"):
     st.cache_data.clear()
 
+filtered_tickers, bhav_meta, universe_source = fetch_high_vol_nse_universe(
+    min_prev_vol=min_prev_vol,
+    min_price=float(min_price),
+    max_price=float(max_price),
+    min_turnover_cr=float(min_turnover_cr),
+)
+
 
 @st.fragment(run_every="60s" if auto_refresh else None)
 def render_live_scanner():
-    if not all_nse_tickers:
-        st.error("Could not fetch NSE symbol list. Click 'Refresh Now' to retry.")
+    if not filtered_tickers:
+        st.warning("No stocks matched the previous-day Bhavcopy volume/turnover filter. Lower the threshold or click Refresh Now.")
         return
 
-    df_signals, last_scan_ist = run_fast_scanner(
-        tickers=tuple(all_nse_tickers),
+    df_signals, last_scan_ist = run_scanner(
+        tickers=tuple(filtered_tickers),
+        meta_map=bhav_meta,
         interval=interval,
         period=period,
         min_price=float(min_price),
         max_price=float(max_price),
-        min_vol=int(min_vol),
+        min_prev_vol=min_prev_vol,
         rvol_min=float(rvol_min),
         atr_pct_min=float(atr_pct_min),
         base_bars=int(base_bars),
@@ -411,11 +425,11 @@ def render_live_scanner():
     status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
     st.caption(
         f"Last Scan: **{last_scan_ist}** | TF: **{interval}** ({period}) | "
-        f"Status: **{status_label}** | Universe: **{universe_source}**"
+        f"Status: **{status_label}** | Pre-Filtered Universe: **{universe_source}**"
     )
 
     if df_signals.empty:
-        st.info("No high-volume NSE stocks currently match all filters.")
+        st.info(f"Scanned {len(filtered_tickers)} high-volume stocks — none currently match all intraday breakout & zone criteria.")
     else:
         if signal_filter == "BUY Only":
             filtered = df_signals[df_signals["Signal"] == "BUY"]
@@ -436,7 +450,7 @@ def render_live_scanner():
             "Signal",
             "Strength",
             "CMP",
-            "Volume",
+            "Prev_Vol_Cr",
             "RVOL",
             "Base_Range",
             "Move_vs_Base_%",
