@@ -273,7 +273,6 @@ def analyze_stock(
     else:
         return None
 
-    bar_ts = str(data.index[-1])
     prev_vol_l = bhav_info.get("Prev_Vol_L") if bhav_info else None
     return {
         "Signal": signal,
@@ -294,7 +293,6 @@ def analyze_stock(
         "VWAP": round(vwap_val, 2),
         "RSI_14": round(rsi_val, 1),
         "ATR_%": round(atr_pct_val, 2),
-        "_Bar_TS": bar_ts,
     }
 
 
@@ -357,8 +355,46 @@ def run_scanner(
     if not rows:
         return pd.DataFrame(), scan_ts
 
-    df_out = pd.DataFrame(rows)
+    df_out = (
+        pd.DataFrame(rows)
+        .sort_values(by=["Strength_Score", "RVOL"], ascending=[False, False])
+        .reset_index(drop=True)
+    )
     return df_out, scan_ts
+
+
+def style_entry_column(df: pd.DataFrame):
+    """Color Entry_Trigger green if CMP > Entry_Trigger, red if CMP < Entry_Trigger."""
+    def highlight_entry(col: pd.Series) -> list[str]:
+        styles = []
+        for idx in col.index:
+            cmp_val = df.loc[idx, "CMP"]
+            entry_val = df.loc[idx, "Entry_Trigger"]
+            if cmp_val > entry_val:
+                styles.append("background-color: rgba(22, 163, 74, 0.22); color: #15803d; font-weight: 600;")
+            elif cmp_val < entry_val:
+                styles.append("background-color: rgba(220, 38, 38, 0.22); color: #b91c1c; font-weight: 600;")
+            else:
+                styles.append("")
+        return styles
+
+    return df.style.apply(highlight_entry, subset=["Entry_Trigger"]).format(
+        {
+            "CMP": "{:.2f}",
+            "ROC_%": "{:.2f}",
+            "RVOL": "{:.2f}",
+            "Move_vs_Base_%": "{:.2f}",
+            "Entry_Trigger": "{:.2f}",
+            "Target_1%": "{:.2f}",
+            "Stop_Loss": "{:.2f}",
+            "Demand_Zone": "{:.2f}",
+            "Supply_Zone": "{:.2f}",
+            "Clear_Room_%": "{:.2f}",
+            "VWAP": "{:.2f}",
+            "RSI_14": "{:.1f}",
+            "ATR_%": "{:.2f}",
+        }
+    )
 
 
 def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
@@ -374,9 +410,6 @@ def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
 
 st.set_page_config(page_title="NSE 1% Scanner", layout="wide")
 st.subheader("NSE 1% Base & Zone Scanner")
-
-if "signal_first_seen" not in st.session_state:
-    st.session_state["signal_first_seen"] = {}
 
 auto_refresh = st.sidebar.checkbox("Auto-refresh every 60s", value=True)
 interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=2)
@@ -397,7 +430,6 @@ signal_filter = st.sidebar.radio("Signal Filter", ["All Signals", "BUY Only", "S
 
 if st.sidebar.button("Refresh Now"):
     st.cache_data.clear()
-    st.session_state["signal_first_seen"] = {}
 
 filtered_tickers, bhav_meta, universe_source = fetch_nse_universe(
     min_price=float(min_price),
@@ -436,36 +468,12 @@ def render_live_scanner():
     if df_signals.empty:
         st.info(f"Scanned {len(filtered_tickers)} stocks — none currently match all ROC (±{roc_threshold:.2f}%), breakout & zone rules.")
     else:
-        seen_map = st.session_state["signal_first_seen"]
-        active_keys = set()
-        first_seen_list = []
-
-        for _, row in df_signals.iterrows():
-            key = f"{interval}_{row['Symbol']}_{row['Signal']}"
-            active_keys.add(key)
-            if key not in seen_map:
-                seen_map[key] = last_scan_ist
-            first_seen_list.append(seen_map[key])
-
-        # Prune symbols that are no longer active so re-triggers get fresh timestamps
-        for stale_key in list(seen_map.keys()):
-            if stale_key.startswith(f"{interval}_") and stale_key not in active_keys:
-                del seen_map[stale_key]
-
-        df_signals["First_Seen_IST"] = first_seen_list
-
-        # Sort latest appearing stocks first, then by Strength_Score and RVOL
-        df_signals = df_signals.sort_values(
-            by=["First_Seen_IST", "Strength_Score", "RVOL"],
-            ascending=[False, False, False],
-        ).reset_index(drop=True)
-
         if signal_filter == "BUY Only":
-            filtered = df_signals[df_signals["Signal"] == "BUY"]
+            filtered = df_signals[df_signals["Signal"] == "BUY"].reset_index(drop=True)
         elif signal_filter == "SELL Only":
-            filtered = df_signals[df_signals["Signal"] == "SELL"]
+            filtered = df_signals[df_signals["Signal"] == "SELL"].reset_index(drop=True)
         else:
-            filtered = df_signals
+            filtered = df_signals.reset_index(drop=True)
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Active Setups", len(filtered))
@@ -474,7 +482,7 @@ def render_live_scanner():
         m4.metric("Max |ROC %|", f"{filtered['ROC_%'].abs().max():.2f}%" if not filtered.empty else "—")
 
         display_cols = [
-            "First_Seen_IST",
+            "Scanned_At_IST",
             "Symbol",
             "Signal",
             "Strength",
@@ -493,10 +501,11 @@ def render_live_scanner():
             "RSI_14",
             "ATR_%",
         ]
-        st.dataframe(filtered[display_cols], use_container_width=True, hide_index=True)
+        view_df = filtered[display_cols].copy()
+        st.dataframe(style_entry_column(view_df), use_container_width=True, hide_index=True)
 
-        if not filtered.empty:
-            file_bytes, file_name, mime_type = build_download_payload(filtered[display_cols])
+        if not view_df.empty:
+            file_bytes, file_name, mime_type = build_download_payload(view_df)
             st.download_button(
                 label=f"Download Setups ({file_name.split('.')[-1].upper()})",
                 data=file_bytes,
@@ -506,4 +515,3 @@ def render_live_scanner():
 
 
 render_live_scanner()
-
