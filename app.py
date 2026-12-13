@@ -57,7 +57,11 @@ def fetch_recent_headlines(symbol: str, max_items: int = 3) -> list[str]:
 
 
 @st.cache_data(ttl=300, show_spinner="AI Agent reviewing setups & catalysts...")
-def review_setups_with_ai(setups_records: tuple[tuple, ...], api_key: str) -> pd.DataFrame:
+def review_setups_with_ai(
+    setups_records: tuple[tuple, ...],
+    api_key: str,
+    model_name: str = "gemini-3.5-flash-lite",
+) -> pd.DataFrame:
     """Reviews candidate scanner setups with Gemini and returns structured verdict columns."""
     if not setups_records or not api_key.strip():
         return pd.DataFrame()
@@ -83,7 +87,7 @@ Candidate Setups:
     try:
         client = genai.Client(api_key=api_key.strip())
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=model_name,
             contents=prompt,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -607,6 +611,11 @@ signal_filter = st.sidebar.radio("Signal Filter", ["All Signals", "BUY Only", "S
 
 st.sidebar.markdown("---")
 enable_ai_review = st.sidebar.checkbox("Enable AI Setup Reviewer", value=True)
+ai_model = st.sidebar.selectbox(
+    "Gemini Model",
+    ["gemini-3.5-flash-lite", "gemini-3.5-flash"],
+    index=0,
+)
 gemini_api_key = st.sidebar.text_input(
     "Gemini API Key",
     value=os.getenv("GEMINI_API_KEY", ""),
@@ -708,7 +717,9 @@ def render_live_scanner():
 
         if enable_ai_review and not view_df.empty:
             if not gemini_api_key.strip():
-                st.info("Enter a Gemini API key in the sidebar (or set `GEMINI_API_KEY`) to run AI setup review.")
+                st.info(
+                    "Enter a Gemini API key in the sidebar (or set `GEMINI_API_KEY`) to run AI setup review."
+                )
             else:
                 top_subset = view_df.head(ai_top_n)
                 cache_key = tuple(
@@ -729,7 +740,7 @@ def render_live_scanner():
                         ]
                     ].to_dict(orient="records")
                 )
-                ai_df = review_setups_with_ai(cache_key, gemini_api_key)
+                ai_df = review_setups_with_ai(cache_key, gemini_api_key, ai_model)
                 if not ai_df.empty:
                     view_df = view_df.merge(ai_df, on="Symbol", how="left")
                     priority_cols = [
