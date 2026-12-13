@@ -1,8 +1,14 @@
 from datetime import datetime, timedelta
 from io import BytesIO, StringIO
+import os
+from typing import Literal
 from zoneinfo import ZoneInfo
+
+from google import genai
+from google.genai import types
 import numpy as np
 import pandas as pd
+from pydantic import BaseModel, Field
 import requests
 import streamlit as st
 import yfinance as yf
@@ -10,6 +16,105 @@ import yfinance as yf
 IST = ZoneInfo("Asia/Kolkata")
 
 
+# ---------------------------------------------------------------------------
+# AI Setup Reviewer Schemas & Helpers
+# ---------------------------------------------------------------------------
+class StockReview(BaseModel):
+    symbol: str = Field(description="NSE stock symbol without .NS")
+    verdict: Literal["YES - High Probability", "CAUTION - Mixed", "NO - Avoid Trap"] = Field(
+        description="Overall setup quality rating for hitting ~1% target before stop loss"
+    )
+    hit_1pct_prob: int = Field(
+        ge=0,
+        le=100,
+        description="Estimated probability (0-100) of reaching Target_1% before Stop_Loss",
+    )
+    catalyst_flag: str = Field(
+        description="Short catalyst summary from recent headlines or 'No major news'"
+    )
+    reasoning: str = Field(
+        description="1-2 concise sentences covering clear room to S/D zones, R:R, and trap risks"
+    )
+
+
+class BatchReviewResponse(BaseModel):
+    reviews: list[StockReview]
+
+
+def fetch_recent_headlines(symbol: str, max_items: int = 3) -> list[str]:
+    """Fetches recent headlines via yfinance to provide live news context to the AI agent."""
+    try:
+        news = yf.Ticker(f"{symbol}.NS").news or []
+        headlines: list[str] = []
+        for item in news[:max_items]:
+            content = item.get("content", item) if isinstance(item, dict) else {}
+            title = content.get("title") if isinstance(content, dict) else None
+            if title:
+                headlines.append(str(title).strip())
+        return headlines
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=300, show_spinner="AI Agent reviewing setups & catalysts...")
+def review_setups_with_ai(setups_records: tuple[tuple, ...], api_key: str) -> pd.DataFrame:
+    """Reviews candidate scanner setups with Gemini and returns structured verdict columns."""
+    if not setups_records or not api_key.strip():
+        return pd.DataFrame()
+
+    candidates = [dict(rec) for rec in setups_records]
+    for row in candidates:
+        row["Recent_Headlines"] = fetch_recent_headlines(row["Symbol"])
+
+    prompt = f"""
+You are an intraday NSE equities momentum and risk reviewer.
+Audit each candidate setup from a ±1% momentum scanner. Do NOT blindly validate signals—flag
+late extensions, tight room to supply/demand zones, unfavorable stop distances, or news traps.
+
+Evaluation criteria:
+1. Room vs. Risk: Compare `Clear_Room_%` against the ~1.15% target (`Target_1%`) and `Stop_Loss` distance.
+2. Extension / Exhaustion: Check if `Day_Move_%` is already stretched (>2.5%) or `RSI_14` is near extremes (68-70 BUY / 30-32 SELL).
+3. Catalyst Risk: Inspect `Recent_Headlines` for earnings, corporate actions, block deals, or sharp news volatility.
+
+Candidate Setups:
+{pd.DataFrame(candidates).to_json(orient="records", indent=2)}
+"""
+
+    try:
+        client = genai.Client(api_key=api_key.strip())
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=BatchReviewResponse,
+                temperature=0.2,
+            ),
+        )
+        parsed: BatchReviewResponse | None = response.parsed
+        if not parsed or not parsed.reviews:
+            return pd.DataFrame()
+
+        return pd.DataFrame(
+            [
+                {
+                    "Symbol": r.symbol.strip().upper(),
+                    "AI_Verdict": r.verdict,
+                    "Hit_1%_Prob": r.hit_1pct_prob,
+                    "Catalyst": r.catalyst_flag,
+                    "AI_Notes": r.reasoning,
+                }
+                for r in parsed.reviews
+            ]
+        )
+    except Exception as exc:
+        st.warning(f"AI Reviewer skipped due to API error: {exc}")
+        return pd.DataFrame()
+
+
+# ---------------------------------------------------------------------------
+# NSE Universe & Technical Scanner Functions
+# ---------------------------------------------------------------------------
 @st.cache_data(ttl=21600, show_spinner="Fetching latest NSE Bhavcopy universe...")
 def fetch_nse_universe(
     min_price: float = 30.0,
@@ -54,7 +159,11 @@ def fetch_nse_universe(
                 & (df["TURNOVER_CR"] >= min_turnover_cr)
             ].copy()
 
-            bhav_date = df["DATE1"].iloc[0] if "DATE1" in df.columns and not df.empty else dt.strftime("%d-%b-%Y")
+            bhav_date = (
+                df["DATE1"].iloc[0]
+                if "DATE1" in df.columns and not df.empty
+                else dt.strftime("%d-%b-%Y")
+            )
             meta_map: dict[str, dict] = {}
             tickers: list[str] = []
 
@@ -81,7 +190,9 @@ def fetch_nse_universe(
         )
         if resp_tm.status_code == 200 and "Symbol" in resp_tm.text:
             df_tm = pd.read_csv(StringIO(resp_tm.text))
-            syms = sorted({f"{str(s).strip()}.NS" for s in df_tm["Symbol"].dropna() if str(s).strip()})
+            syms = sorted(
+                {f"{str(s).strip()}.NS" for s in df_tm["Symbol"].dropna() if str(s).strip()}
+            )
             return syms, {}, f"Nifty Total Market Fallback ({len(syms)} stocks)"
     except Exception:
         pass
@@ -89,7 +200,9 @@ def fetch_nse_universe(
     return [], {}, "Failed to fetch NSE universe"
 
 
-def detect_demand_supply_zones(df: pd.DataFrame, current_price: float, lookback: int = 40) -> tuple[float, float]:
+def detect_demand_supply_zones(
+    df: pd.DataFrame, current_price: float, lookback: int = 40
+) -> tuple[float, float]:
     recent = df.tail(lookback)
     if len(recent) < 5:
         return np.nan, np.nan
@@ -142,7 +255,6 @@ def analyze_stock(
     if not (min_price <= cmp_val <= max_price):
         return None
 
-    # Short-burst ROC (captures active acceleration right now)
     past_close = float(data["Close"].iloc[-1 - roc_period])
     if past_close <= 0 or np.isnan(past_close):
         return None
@@ -150,10 +262,13 @@ def analyze_stock(
     if abs(roc_val) < roc_threshold:
         return None
 
-    # Session & Time-of-Day Adjusted RVOL
     typical_price = (data["High"] + data["Low"] + data["Close"]) / 3.0
     if interval != "1d" and isinstance(data.index, pd.DatetimeIndex):
-        ist_idx = data.index.tz_convert(IST) if data.index.tz is not None else data.index.tz_localize(IST)
+        ist_idx = (
+            data.index.tz_convert(IST)
+            if data.index.tz is not None
+            else data.index.tz_localize(IST)
+        )
         session_dates = ist_idx.date
         latest_date = session_dates[-1]
         today_mask = session_dates == latest_date
@@ -163,10 +278,11 @@ def analyze_stock(
 
         day_open = float(today_df["Open"].iloc[0])
         prev_days_df = data[~today_mask]
-        prev_day_close = float(prev_days_df["Close"].iloc[-1]) if not prev_days_df.empty else day_open
+        prev_day_close = (
+            float(prev_days_df["Close"].iloc[-1]) if not prev_days_df.empty else day_open
+        )
         day_move_pct = ((cmp_val - prev_day_close) / prev_day_close) * 100.0
 
-        # Cumulative volume up to current bar vs prior days up to same bar count
         bars_elapsed = len(today_df)
         today_cum_vol = float(today_df["Volume"].sum())
         prior_cum_vols = [
@@ -180,21 +296,28 @@ def analyze_stock(
             avg_bar_vol = float(data["Volume"].iloc[-21:-1].mean())
             tod_rvol = (float(latest["Volume"]) / avg_bar_vol) if avg_bar_vol > 0 else 0.0
 
-        # Current bar spike RVOL
         avg_bar_vol = float(data["Volume"].iloc[-21:-1].mean())
         bar_rvol = (float(latest["Volume"]) / avg_bar_vol) if avg_bar_vol > 0 else 0.0
         rvol_val = max(tod_rvol, bar_rvol)
 
         pv = typical_price * data["Volume"]
         vwap_val = float(
-            (pv.groupby(session_dates).cumsum() / data["Volume"].groupby(session_dates).cumsum().replace(0, np.nan)).iloc[-1]
+            (
+                pv.groupby(session_dates).cumsum()
+                / data["Volume"].groupby(session_dates).cumsum().replace(0, np.nan)
+            ).iloc[-1]
         )
         base_slice = today_df.iloc[:base_bars]
     else:
-        # 1d fallback: normalize today's partial volume by fraction of NSE session elapsed (09:15 - 15:30 = 375 mins)
         now_ist = datetime.now(IST)
-        mins_open = max(15, min(375, (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15)))
-        session_frac = (mins_open / 375.0) if (9 <= now_ist.hour <= 15 and now_ist.weekday() < 5) else 1.0
+        mins_open = max(
+            15, min(375, (now_ist.hour * 60 + now_ist.minute) - (9 * 60 + 15))
+        )
+        session_frac = (
+            (mins_open / 375.0)
+            if (9 <= now_ist.hour <= 15 and now_ist.weekday() < 5)
+            else 1.0
+        )
         avg_vol_20 = float(data["Volume"].iloc[-21:-1].mean())
         rvol_val = (float(latest["Volume"]) / session_frac) / avg_vol_20 if avg_vol_20 > 0 else 0.0
 
@@ -205,7 +328,6 @@ def analyze_stock(
         vwap_val = float((rolling_pv / rolling_v).iloc[-1])
         base_slice = data.iloc[-2:-1]
 
-    # Filter out dead stocks (< min_day_move_pct) AND already-exhausted stocks (> max_day_move_pct)
     if not (min_day_move_pct <= abs(day_move_pct) <= max_day_move_pct):
         return None
     if rvol_val < rvol_min or np.isnan(vwap_val) or base_slice.empty:
@@ -214,18 +336,15 @@ def analyze_stock(
     base_high = float(base_slice["High"].max())
     base_low = float(base_slice["Low"].min())
 
-    # Candle Close Strength (CLV): ensures latest candle is closing near its high (BUY) or low (SELL)
     bar_range = float(latest["High"] - latest["Low"])
     clv = ((cmp_val - float(latest["Low"])) / bar_range) if bar_range > 0 else 0.5
 
-    # RSI (14)
     delta = data["Close"].diff()
     avg_gain = delta.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
     avg_loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
     rsi_val = float((100.0 - (100.0 / (1.0 + rs))).iloc[-1])
 
-    # ATR (14) & ATR %
     prev_close = data["Close"].shift(1)
     tr = pd.concat(
         [
@@ -246,7 +365,6 @@ def analyze_stock(
     room_to_supply_pct = ((supply_zone - cmp_val) / cmp_val) * 100.0
     room_to_demand_pct = ((cmp_val - demand_zone) / cmp_val) * 100.0
 
-    # Impulse Velocity Score (0 - 100): prioritizes live acceleration + RVOL
     rvol_score = min(rvol_val / 3.0, 1.0) * 35.0
     roc_score = min(abs(roc_val) / (roc_threshold * 2.0), 1.0) * 40.0
     atr_score = min(atr_pct_val / (effective_atr_min * 2.5), 1.0) * 25.0
@@ -391,30 +509,35 @@ def style_entry_column(df: pd.DataFrame):
             cmp_val = df.loc[idx, "CMP"]
             entry_val = df.loc[idx, "Entry_Trigger"]
             if cmp_val > entry_val:
-                styles.append("background-color: rgba(22, 163, 74, 0.22); color: #15803d; font-weight: 600;")
+                styles.append(
+                    "background-color: rgba(22, 163, 74, 0.22); color: #15803d; font-weight: 600;"
+                )
             elif cmp_val < entry_val:
-                styles.append("background-color: rgba(220, 38, 38, 0.22); color: #b91c1c; font-weight: 600;")
+                styles.append(
+                    "background-color: rgba(220, 38, 38, 0.22); color: #b91c1c; font-weight: 600;"
+                )
             else:
                 styles.append("")
         return styles
 
-    return df.style.apply(highlight_entry, subset=["Entry_Trigger"]).format(
-        {
-            "CMP": "{:.2f}",
-            "Day_Move_%": "{:.2f}",
-            "ROC_%": "{:.2f}",
-            "RVOL": "{:.2f}",
-            "Entry_Trigger": "{:.2f}",
-            "Target_1%": "{:.2f}",
-            "Stop_Loss": "{:.2f}",
-            "Demand_Zone": "{:.2f}",
-            "Supply_Zone": "{:.2f}",
-            "Clear_Room_%": "{:.2f}",
-            "VWAP": "{:.2f}",
-            "RSI_14": "{:.1f}",
-            "ATR_%": "{:.2f}",
-        }
-    )
+    fmt_map = {
+        "CMP": "{:.2f}",
+        "Day_Move_%": "{:.2f}",
+        "ROC_%": "{:.2f}",
+        "RVOL": "{:.2f}",
+        "Entry_Trigger": "{:.2f}",
+        "Target_1%": "{:.2f}",
+        "Stop_Loss": "{:.2f}",
+        "Demand_Zone": "{:.2f}",
+        "Supply_Zone": "{:.2f}",
+        "Clear_Room_%": "{:.2f}",
+        "VWAP": "{:.2f}",
+        "RSI_14": "{:.1f}",
+        "ATR_%": "{:.2f}",
+        "Hit_1%_Prob": "{:.0f}%",
+    }
+    active_fmt = {k: v for k, v in fmt_map.items() if k in df.columns}
+    return df.style.apply(highlight_entry, subset=["Entry_Trigger"]).format(active_fmt)
 
 
 def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
@@ -423,35 +546,73 @@ def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
         buf = BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as writer:
             df.to_excel(writer, index=False, sheet_name="1Pct_Setups")
-        return buf.getvalue(), f"nse_1pct_setups_{ts}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        return (
+            buf.getvalue(),
+            f"nse_1pct_setups_{ts}.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
     except ModuleNotFoundError:
-        return df.to_csv(index=False).encode("utf-8"), f"nse_1pct_setups_{ts}.csv", "text/csv"
+        return (
+            df.to_csv(index=False).encode("utf-8"),
+            f"nse_1pct_setups_{ts}.csv",
+            "text/csv",
+        )
 
 
+# ---------------------------------------------------------------------------
+# Streamlit UI
+# ---------------------------------------------------------------------------
 st.set_page_config(page_title="NSE Live Moving Stock Scanner", layout="wide")
-st.subheader("NSE Live Moving Stock Scanner (±1% Momentum Engine)")
+st.subheader("NSE Live Moving Stock Scanner (±1% Momentum Engine + AI Reviewer)")
 
 auto_refresh = st.sidebar.checkbox("Auto-refresh every 60s", value=True)
 interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=0)
 period = "6mo" if interval == "1d" else "5d"
 
 col_p1, col_p2 = st.sidebar.columns(2)
-min_price = col_p1.number_input("Min Price (₹)", min_value=1.0, max_value=10000.0, value=30.0, step=10.0)
-max_price = col_p2.number_input("Max Price (₹)", min_value=50.0, max_value=50000.0, value=700.0, step=50.0)
+min_price = col_p1.number_input(
+    "Min Price (₹)", min_value=1.0, max_value=10000.0, value=30.0, step=10.0
+)
+max_price = col_p2.number_input(
+    "Max Price (₹)", min_value=50.0, max_value=50000.0, value=700.0, step=50.0
+)
 
-min_turnover_cr = st.sidebar.number_input("Min Prev Day Turnover (₹ Cr)", min_value=0.0, max_value=1000.0, value=15.0, step=5.0)
+min_turnover_cr = st.sidebar.number_input(
+    "Min Prev Day Turnover (₹ Cr)", min_value=0.0, max_value=1000.0, value=15.0, step=5.0
+)
 
 col_m1, col_m2 = st.sidebar.columns(2)
-min_day_move_pct = col_m1.number_input("Min Day Move (%)", min_value=0.1, max_value=10.0, value=0.50, step=0.1)
-max_day_move_pct = col_m2.number_input("Max Day Move (%)", min_value=1.0, max_value=20.0, value=3.50, step=0.25)
+min_day_move_pct = col_m1.number_input(
+    "Min Day Move (%)", min_value=0.1, max_value=10.0, value=0.50, step=0.1
+)
+max_day_move_pct = col_m2.number_input(
+    "Max Day Move (%)", min_value=1.0, max_value=20.0, value=3.50, step=0.25
+)
 
-roc_threshold = st.sidebar.number_input("Burst ROC Threshold (±%)", min_value=0.1, max_value=15.0, value=0.55, step=0.05)
+roc_threshold = st.sidebar.number_input(
+    "Burst ROC Threshold (±%)", min_value=0.1, max_value=15.0, value=0.55, step=0.05
+)
 roc_period = st.sidebar.slider("ROC Lookback Bars", min_value=2, max_value=20, value=4)
-rvol_min = st.sidebar.slider("Min Time-Adjusted RVOL", min_value=1.0, max_value=5.0, value=1.5, step=0.1)
+rvol_min = st.sidebar.slider(
+    "Min Time-Adjusted RVOL", min_value=1.0, max_value=5.0, value=1.5, step=0.1
+)
 base_bars = st.sidebar.slider("Opening Base Candles", min_value=1, max_value=6, value=3)
-min_room_pct = st.sidebar.number_input("Min Clear Room to Zone (%)", min_value=0.5, max_value=5.0, value=1.35, step=0.1)
-atr_pct_min = st.sidebar.number_input("Min ATR %", min_value=0.1, max_value=10.0, value=0.35, step=0.05)
+min_room_pct = st.sidebar.number_input(
+    "Min Clear Room to Zone (%)", min_value=0.5, max_value=5.0, value=1.35, step=0.1
+)
+atr_pct_min = st.sidebar.number_input(
+    "Min ATR %", min_value=0.1, max_value=10.0, value=0.35, step=0.05
+)
 signal_filter = st.sidebar.radio("Signal Filter", ["All Signals", "BUY Only", "SELL Only"], index=0)
+
+st.sidebar.markdown("---")
+enable_ai_review = st.sidebar.checkbox("Enable AI Setup Reviewer", value=True)
+gemini_api_key = st.sidebar.text_input(
+    "Gemini API Key",
+    value=os.getenv("GEMINI_API_KEY", ""),
+    type="password",
+)
+ai_top_n = st.sidebar.slider("Max Setups for AI Review", min_value=1, max_value=15, value=8)
 
 if st.sidebar.button("Refresh Now"):
     st.cache_data.clear()
@@ -466,7 +627,9 @@ filtered_tickers, _, universe_source = fetch_nse_universe(
 @st.fragment(run_every="60s" if auto_refresh else None)
 def render_live_scanner():
     if not filtered_tickers:
-        st.warning("No stocks matched the current price/turnover filter. Adjust filters or click Refresh Now.")
+        st.warning(
+            "No stocks matched the current price/turnover filter. Adjust filters or click Refresh Now."
+        )
         return
 
     df_signals, last_scan_ist = run_scanner(
@@ -487,8 +650,10 @@ def render_live_scanner():
 
     status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
     st.caption(
-        f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | Day Move Window: **±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}%** | "
-        f"Burst ROC({roc_period}): **±{roc_threshold:.2f}%** | Status: **{status_label}** | Universe: **{universe_source}**"
+        f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | "
+        f"Day Move Window: **±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}%** | "
+        f"Burst ROC({roc_period}): **±{roc_threshold:.2f}%** | Status: **{status_label}** | "
+        f"Universe: **{universe_source}**"
     )
 
     if df_signals.empty:
@@ -506,9 +671,18 @@ def render_live_scanner():
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Active Movers", len(filtered))
-        m2.metric("BUY / SELL", f"{(filtered['Signal'] == 'BUY').sum()} / {(filtered['Signal'] == 'SELL').sum()}")
-        m3.metric("Top Strength", f"{filtered['Strength_Score'].max():.1f}/100" if not filtered.empty else "—")
-        m4.metric("Top Time-RVOL", f"{filtered['RVOL'].max():.2f}x" if not filtered.empty else "—")
+        m2.metric(
+            "BUY / SELL",
+            f"{(filtered['Signal'] == 'BUY').sum()} / {(filtered['Signal'] == 'SELL').sum()}",
+        )
+        m3.metric(
+            "Top Strength",
+            f"{filtered['Strength_Score'].max():.1f}/100" if not filtered.empty else "—",
+        )
+        m4.metric(
+            "Top Time-RVOL",
+            f"{filtered['RVOL'].max():.2f}x" if not filtered.empty else "—",
+        )
 
         display_cols = [
             "Scanned_At_IST",
@@ -531,6 +705,45 @@ def render_live_scanner():
             "ATR_%",
         ]
         view_df = filtered[display_cols].copy()
+
+        if enable_ai_review and not view_df.empty:
+            if not gemini_api_key.strip():
+                st.info("Enter a Gemini API key in the sidebar (or set `GEMINI_API_KEY`) to run AI setup review.")
+            else:
+                top_subset = view_df.head(ai_top_n)
+                cache_key = tuple(
+                    tuple(sorted(row.items()))
+                    for row in top_subset[
+                        [
+                            "Symbol",
+                            "Signal",
+                            "CMP",
+                            "Day_Move_%",
+                            "ROC_%",
+                            "RVOL",
+                            "Target_1%",
+                            "Stop_Loss",
+                            "Clear_Room_%",
+                            "RSI_14",
+                            "ATR_%",
+                        ]
+                    ].to_dict(orient="records")
+                )
+                ai_df = review_setups_with_ai(cache_key, gemini_api_key)
+                if not ai_df.empty:
+                    view_df = view_df.merge(ai_df, on="Symbol", how="left")
+                    priority_cols = [
+                        "Scanned_At_IST",
+                        "Symbol",
+                        "Signal",
+                        "AI_Verdict",
+                        "Hit_1%_Prob",
+                        "AI_Notes",
+                        "Catalyst",
+                    ]
+                    remaining_cols = [c for c in view_df.columns if c not in priority_cols]
+                    view_df = view_df[priority_cols + remaining_cols]
+
         st.dataframe(style_entry_column(view_df), use_container_width=True, hide_index=True)
 
         if not view_df.empty:
