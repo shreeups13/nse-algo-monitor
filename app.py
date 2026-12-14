@@ -618,7 +618,7 @@ ai_model = st.sidebar.selectbox(
 )
 gemini_api_key = st.sidebar.text_input(
     "Gemini API Key",
-    value=os.getenv("GEMINI_API_KEY", ""),
+    value=os.getenv("GEMINI_API_KEY", "AQ.Ab8RN6K--xB2Gt2dd5ylxaJPx28aL7bbrDbWLUvq5C1EdDmW-g"),
     type="password",
 )
 ai_top_n = st.sidebar.slider("Max Setups for AI Review", min_value=1, max_value=15, value=8)
