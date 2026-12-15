@@ -277,10 +277,10 @@ def analyze_stock(
         if len(today_df) < max(2, base_bars):
             return None
 
-        # Current-day cumulative turnover in ₹ Crores
+        # Current-day cumulative turnover in ₹ Crores (must be strictly > min_curr_turnover_cr)
         today_tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3.0
         curr_turnover_cr = float((today_tp * today_df["Volume"]).sum()) / 1e7
-        if curr_turnover_cr < min_curr_turnover_cr:
+        if not (curr_turnover_cr > min_curr_turnover_cr):
             return None
 
         day_open = float(today_df["Open"].iloc[0])
@@ -316,10 +316,10 @@ def analyze_stock(
         )
         base_slice = today_df.iloc[:base_bars]
     else:
-        # 1d fallback: current day's rupee turnover in ₹ Crores
+        # 1d fallback: current day's rupee turnover in ₹ Crores (> min_curr_turnover_cr)
         latest_tp = float((latest["High"] + latest["Low"] + latest["Close"]) / 3.0)
         curr_turnover_cr = (latest_tp * float(latest["Volume"])) / 1e7
-        if curr_turnover_cr < min_curr_turnover_cr:
+        if not (curr_turnover_cr > min_curr_turnover_cr):
             return None
 
         now_ist = datetime.now(IST)
@@ -546,241 +546,4 @@ def style_entry_column(df: pd.DataFrame):
         "Target_1%": "{:.2f}",
         "Stop_Loss": "{:.2f}",
         "Demand_Zone": "{:.2f}",
-        "Supply_Zone": "{:.2f}",
-        "Clear_Room_%": "{:.2f}",
-        "VWAP": "{:.2f}",
-        "RSI_14": "{:.1f}",
-        "ATR_%": "{:.2f}",
-        "Hit_1%_Prob": "{:.0f}%",
-    }
-    active_fmt = {k: v for k, v in fmt_map.items() if k in df.columns}
-    return df.style.apply(highlight_entry, subset=["Entry_Trigger"]).format(active_fmt)
-
-
-def build_download_payload(df: pd.DataFrame) -> tuple[bytes, str, str]:
-    ts = datetime.now(IST).strftime("%Y%m%d_%H%M")
-    try:
-        buf = BytesIO()
-        with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-            df.to_excel(writer, index=False, sheet_name="1Pct_Setups")
-        return (
-            buf.getvalue(),
-            f"nse_1pct_setups_{ts}.xlsx",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
-    except ModuleNotFoundError:
-        return (
-            df.to_csv(index=False).encode("utf-8"),
-            f"nse_1pct_setups_{ts}.csv",
-            "text/csv",
-        )
-
-
-# ---------------------------------------------------------------------------
-# Streamlit UI
-# ---------------------------------------------------------------------------
-st.set_page_config(page_title="NSE Live Moving Stock Scanner", layout="wide")
-st.subheader("NSE Live Moving Stock Scanner (±1% Momentum Engine + AI Reviewer)")
-
-auto_refresh = st.sidebar.checkbox("Auto-refresh every 60s", value=True)
-interval = st.sidebar.selectbox("Candle Interval", ["5m", "15m", "1d"], index=0)
-period = "6mo" if interval == "1d" else "5d"
-
-col_p1, col_p2 = st.sidebar.columns(2)
-min_price = col_p1.number_input(
-    "Min Price (₹)", min_value=1.0, max_value=10000.0, value=30.0, step=10.0
-)
-max_price = col_p2.number_input(
-    "Max Price (₹)", min_value=50.0, max_value=50000.0, value=700.0, step=50.0
-)
-
-min_curr_turnover_cr = st.sidebar.number_input(
-    "Min Current Day Turnover (₹ Cr)", min_value=0.0, max_value=1000.0, value=5.0, step=1.0
-)
-
-col_m1, col_m2 = st.sidebar.columns(2)
-min_day_move_pct = col_m1.number_input(
-    "Min Day Move (%)", min_value=0.1, max_value=10.0, value=0.50, step=0.1
-)
-max_day_move_pct = col_m2.number_input(
-    "Max Day Move (%)", min_value=1.0, max_value=20.0, value=3.50, step=0.25
-)
-
-roc_threshold = st.sidebar.number_input(
-    "Burst ROC Threshold (±%)", min_value=0.1, max_value=15.0, value=0.55, step=0.05
-)
-roc_period = st.sidebar.slider("ROC Lookback Bars", min_value=2, max_value=20, value=4)
-rvol_min = st.sidebar.slider(
-    "Min Time-Adjusted RVOL", min_value=1.0, max_value=5.0, value=1.5, step=0.1
-)
-base_bars = st.sidebar.slider("Opening Base Candles", min_value=1, max_value=6, value=3)
-min_room_pct = st.sidebar.number_input(
-    "Min Clear Room to Zone (%)", min_value=0.5, max_value=5.0, value=1.35, step=0.1
-)
-atr_pct_min = st.sidebar.number_input(
-    "Min ATR %", min_value=0.1, max_value=10.0, value=0.35, step=0.05
-)
-signal_filter = st.sidebar.radio("Signal Filter", ["All Signals", "BUY Only", "SELL Only"], index=0)
-
-st.sidebar.markdown("---")
-enable_ai_review = st.sidebar.checkbox("Enable AI Setup Reviewer", value=True)
-ai_model = st.sidebar.selectbox(
-    "Gemini Model",
-    ["gemini-3.5-flash-lite", "gemini-3.5-flash"],
-    index=0,
-)
-gemini_api_key = st.sidebar.text_input(
-    "Gemini API Key",
-    value=os.getenv("GEMINI_API_KEY", ""),
-    type="password",
-)
-ai_top_n = st.sidebar.slider("Max Setups for AI Review", min_value=1, max_value=15, value=8)
-
-if st.sidebar.button("Refresh Now"):
-    st.cache_data.clear()
-
-filtered_tickers, _, universe_source = fetch_nse_universe(
-    min_price=float(min_price),
-    max_price=float(max_price),
-)
-
-
-@st.fragment(run_every="60s" if auto_refresh else None)
-def render_live_scanner():
-    if not filtered_tickers:
-        st.warning(
-            "No stocks matched the current price filter. Adjust price range or click Refresh Now."
-        )
-        return
-
-    df_signals, last_scan_ist = run_scanner(
-        tickers=tuple(filtered_tickers),
-        interval=interval,
-        period=period,
-        min_price=float(min_price),
-        max_price=float(max_price),
-        min_curr_turnover_cr=float(min_curr_turnover_cr),
-        rvol_min=float(rvol_min),
-        roc_threshold=float(roc_threshold),
-        roc_period=int(roc_period),
-        min_day_move_pct=float(min_day_move_pct),
-        max_day_move_pct=float(max_day_move_pct),
-        atr_pct_min=float(atr_pct_min),
-        base_bars=int(base_bars),
-        min_room_pct=float(min_room_pct),
-    )
-
-    status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
-    st.caption(
-        f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | "
-        f"Min Curr Turnover: **₹{min_curr_turnover_cr:.1f} Cr** | "
-        f"Day Move: **±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}%** | "
-        f"Burst ROC({roc_period}): **±{roc_threshold:.2f}%** | Status: **{status_label}** | "
-        f"Universe: **{universe_source}**"
-    )
-
-    if df_signals.empty:
-        st.info(
-            f"Scanned {len(filtered_tickers)} stocks — none currently meet Min Current Day Turnover "
-            f"(₹{min_curr_turnover_cr:.1f} Cr) and the ±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}% breakout criteria."
-        )
-    else:
-        if signal_filter == "BUY Only":
-            filtered = df_signals[df_signals["Signal"] == "BUY"].reset_index(drop=True)
-        elif signal_filter == "SELL Only":
-            filtered = df_signals[df_signals["Signal"] == "SELL"].reset_index(drop=True)
-        else:
-            filtered = df_signals.reset_index(drop=True)
-
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Active Movers", len(filtered))
-        m2.metric(
-            "BUY / SELL",
-            f"{(filtered['Signal'] == 'BUY').sum()} / {(filtered['Signal'] == 'SELL').sum()}",
-        )
-        m3.metric(
-            "Top Strength",
-            f"{filtered['Strength_Score'].max():.1f}/100" if not filtered.empty else "—",
-        )
-        m4.metric(
-            "Top Time-RVOL",
-            f"{filtered['RVOL'].max():.2f}x" if not filtered.empty else "—",
-        )
-
-        display_cols = [
-            "Scanned_At_IST",
-            "Symbol",
-            "Signal",
-            "Strength",
-            "CMP",
-            "Curr_Turnover_Cr",
-            "Day_Move_%",
-            "ROC_%",
-            "RVOL",
-            "Base_Range",
-            "Entry_Trigger",
-            "Target_1%",
-            "Stop_Loss",
-            "Demand_Zone",
-            "Supply_Zone",
-            "Clear_Room_%",
-            "VWAP",
-            "RSI_14",
-            "ATR_%",
-        ]
-        view_df = filtered[display_cols].copy()
-
-        if enable_ai_review and not view_df.empty:
-            if not gemini_api_key.strip():
-                st.info(
-                    "Enter a Gemini API key in the sidebar (or set `GEMINI_API_KEY`) to run AI setup review."
-                )
-            else:
-                top_subset = view_df.head(ai_top_n)
-                cache_key = tuple(
-                    tuple(sorted(row.items()))
-                    for row in top_subset[
-                        [
-                            "Symbol",
-                            "Signal",
-                            "CMP",
-                            "Curr_Turnover_Cr",
-                            "Day_Move_%",
-                            "ROC_%",
-                            "RVOL",
-                            "Target_1%",
-                            "Stop_Loss",
-                            "Clear_Room_%",
-                            "RSI_14",
-                            "ATR_%",
-                        ]
-                    ].to_dict(orient="records")
-                )
-                ai_df = review_setups_with_ai(cache_key, gemini_api_key, ai_model)
-                if not ai_df.empty:
-                    view_df = view_df.merge(ai_df, on="Symbol", how="left")
-                    priority_cols = [
-                        "Scanned_At_IST",
-                        "Symbol",
-                        "Signal",
-                        "AI_Verdict",
-                        "Hit_1%_Prob",
-                        "AI_Notes",
-                        "Catalyst",
-                    ]
-                    remaining_cols = [c for c in view_df.columns if c not in priority_cols]
-                    view_df = view_df[priority_cols + remaining_cols]
-
-        st.dataframe(style_entry_column(view_df), use_container_width=True, hide_index=True)
-
-        if not view_df.empty:
-            file_bytes, file_name, mime_type = build_download_payload(view_df)
-            st.download_button(
-                label=f"Download Movers ({file_name.split('.')[-1].upper()})",
-                data=file_bytes,
-                file_name=file_name,
-                mime=mime_type,
-            )
-
-
-render_live_scanner()
+        "Supply
