@@ -233,11 +233,11 @@ def analyze_stock(
     interval: str,
     min_price: float,
     max_price: float,
+    min_today_vol_cr: float,
+    min_price_move_pct: float,
     rvol_min: float,
     roc_threshold: float,
     roc_period: int,
-    min_day_move_pct: float,
-    max_day_move_pct: float,
     atr_pct_min: float,
     base_bars: int,
     min_room_pct: float,
@@ -276,6 +276,11 @@ def analyze_stock(
         if len(today_df) < max(2, base_bars):
             return None
 
+        today_vol = float(today_df["Volume"].sum())
+        today_vol_cr = today_vol / 1e7
+        if not (today_vol_cr > min_today_vol_cr):
+            return None
+
         today_tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3.0
         curr_turnover_cr = float((today_tp * today_df["Volume"]).sum()) / 1e7
 
@@ -287,14 +292,13 @@ def analyze_stock(
         day_move_pct = ((cmp_val - prev_day_close) / prev_day_close) * 100.0
 
         bars_elapsed = len(today_df)
-        today_cum_vol = float(today_df["Volume"].sum())
         prior_cum_vols = [
             float(grp["Volume"].iloc[:bars_elapsed].sum())
             for _, grp in prev_days_df.groupby(ist_idx[~today_mask].date)
             if len(grp) >= min(bars_elapsed, 3)
         ]
         if prior_cum_vols and np.mean(prior_cum_vols) > 0:
-            tod_rvol = today_cum_vol / float(np.mean(prior_cum_vols))
+            tod_rvol = today_vol / float(np.mean(prior_cum_vols))
         else:
             avg_bar_vol = float(data["Volume"].iloc[-21:-1].mean())
             tod_rvol = (float(latest["Volume"]) / avg_bar_vol) if avg_bar_vol > 0 else 0.0
@@ -312,8 +316,13 @@ def analyze_stock(
         )
         base_slice = today_df.iloc[:base_bars]
     else:
+        today_vol = float(latest["Volume"])
+        today_vol_cr = today_vol / 1e7
+        if not (today_vol_cr > min_today_vol_cr):
+            return None
+
         latest_tp = float((latest["High"] + latest["Low"] + latest["Close"]) / 3.0)
-        curr_turnover_cr = (latest_tp * float(latest["Volume"])) / 1e7
+        curr_turnover_cr = (latest_tp * today_vol) / 1e7
 
         now_ist = datetime.now(IST)
         mins_open = max(
@@ -325,7 +334,7 @@ def analyze_stock(
             else 1.0
         )
         avg_vol_20 = float(data["Volume"].iloc[-21:-1].mean())
-        rvol_val = (float(latest["Volume"]) / session_frac) / avg_vol_20 if avg_vol_20 > 0 else 0.0
+        rvol_val = (today_vol / session_frac) / avg_vol_20 if avg_vol_20 > 0 else 0.0
 
         prev_day_close = float(data["Close"].iloc[-2])
         day_move_pct = ((cmp_val - prev_day_close) / prev_day_close) * 100.0
@@ -334,7 +343,7 @@ def analyze_stock(
         vwap_val = float((rolling_pv / rolling_v).iloc[-1])
         base_slice = data.iloc[-2:-1]
 
-    if not (min_day_move_pct <= abs(day_move_pct) <= max_day_move_pct):
+    if not (abs(day_move_pct) > min_price_move_pct):
         return None
     if rvol_val < rvol_min or np.isnan(vwap_val) or base_slice.empty:
         return None
@@ -385,7 +394,7 @@ def analyze_stock(
 
     is_buy = (
         (roc_val >= roc_threshold)
-        and (day_move_pct >= min_day_move_pct)
+        and (day_move_pct > min_price_move_pct)
         and (cmp_val > vwap_val)
         and (cmp_val > base_high)
         and (clv >= 0.60)
@@ -394,7 +403,7 @@ def analyze_stock(
     )
     is_sell = (
         (roc_val <= -roc_threshold)
-        and (day_move_pct <= -min_day_move_pct)
+        and (day_move_pct < -min_price_move_pct)
         and (cmp_val < vwap_val)
         and (cmp_val < base_low)
         and (clv <= 0.40)
@@ -422,6 +431,7 @@ def analyze_stock(
         "Strength": strength_label,
         "Strength_Score": strength_score,
         "CMP": round(cmp_val, 2),
+        "Today_Vol_Cr": round(today_vol_cr, 2),
         "Curr_Turnover_Cr": round(curr_turnover_cr, 2),
         "Day_Move_%": round(day_move_pct, 2),
         "ROC_%": round(roc_val, 2),
@@ -446,11 +456,11 @@ def run_scanner(
     period: str,
     min_price: float,
     max_price: float,
+    min_today_vol_cr: float,
+    min_price_move_pct: float,
     rvol_min: float,
     roc_threshold: float,
     roc_period: int,
-    min_day_move_pct: float,
-    max_day_move_pct: float,
     atr_pct_min: float,
     base_bars: int,
     min_room_pct: float,
@@ -483,11 +493,11 @@ def run_scanner(
                     interval=interval,
                     min_price=min_price,
                     max_price=max_price,
+                    min_today_vol_cr=min_today_vol_cr,
+                    min_price_move_pct=min_price_move_pct,
                     rvol_min=rvol_min,
                     roc_threshold=roc_threshold,
                     roc_period=roc_period,
-                    min_day_move_pct=min_day_move_pct,
-                    max_day_move_pct=max_day_move_pct,
                     atr_pct_min=atr_pct_min,
                     base_bars=base_bars,
                     min_room_pct=min_room_pct,
@@ -529,6 +539,7 @@ def style_entry_column(df: pd.DataFrame):
 
     fmt_map = {
         "CMP": "{:.2f}",
+        "Today_Vol_Cr": "{:.2f}",
         "Curr_Turnover_Cr": "{:.2f}",
         "Day_Move_%": "{:.2f}",
         "ROC_%": "{:.2f}",
@@ -585,12 +596,11 @@ max_price = col_p2.number_input(
     "Max Price (₹)", min_value=50.0, max_value=50000.0, value=700.0, step=50.0
 )
 
-col_m1, col_m2 = st.sidebar.columns(2)
-min_day_move_pct = col_m1.number_input(
-    "Min Day Move (%)", min_value=0.1, max_value=10.0, value=0.50, step=0.1
+min_today_vol_cr = st.sidebar.number_input(
+    "Today Trade Volume (> Cr shares)", min_value=0.0, max_value=500.0, value=1.0, step=0.5
 )
-max_day_move_pct = col_m2.number_input(
-    "Max Day Move (%)", min_value=1.0, max_value=20.0, value=3.50, step=0.25
+min_price_move_pct = st.sidebar.number_input(
+    "Price Movement (> %)", min_value=0.0, max_value=50.0, value=10.0, step=0.5
 )
 
 roc_threshold = st.sidebar.number_input(
@@ -646,11 +656,11 @@ def render_live_scanner():
         period=period,
         min_price=float(min_price),
         max_price=float(max_price),
+        min_today_vol_cr=float(min_today_vol_cr),
+        min_price_move_pct=float(min_price_move_pct),
         rvol_min=float(rvol_min),
         roc_threshold=float(roc_threshold),
         roc_period=int(roc_period),
-        min_day_move_pct=float(min_day_move_pct),
-        max_day_move_pct=float(max_day_move_pct),
         atr_pct_min=float(atr_pct_min),
         base_bars=int(base_bars),
         min_room_pct=float(min_room_pct),
@@ -659,15 +669,16 @@ def render_live_scanner():
     status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
     st.caption(
         f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | "
-        f"Day Move: **±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}%** | "
+        f"Today Vol: **> {min_today_vol_cr:.2f} Cr** | "
+        f"Price Move: **> ±{min_price_move_pct:.2f}%** | "
         f"Burst ROC({roc_period}): **±{roc_threshold:.2f}%** | Status: **{status_label}** | "
         f"Universe: **{universe_source}**"
     )
 
     if df_signals.empty:
         st.info(
-            f"Scanned {len(filtered_tickers)} stocks — none currently match the "
-            f"±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}% breakout criteria."
+            f"Scanned {len(filtered_tickers)} stocks — none currently match Today Volume "
+            f"> {min_today_vol_cr:.2f} Cr and Price Movement > ±{min_price_move_pct:.2f}%."
         )
     else:
         if signal_filter == "BUY Only":
@@ -698,6 +709,7 @@ def render_live_scanner():
             "Signal",
             "Strength",
             "CMP",
+            "Today_Vol_Cr",
             "Curr_Turnover_Cr",
             "Day_Move_%",
             "ROC_%",
@@ -729,6 +741,7 @@ def render_live_scanner():
                             "Symbol",
                             "Signal",
                             "CMP",
+                            "Today_Vol_Cr",
                             "Curr_Turnover_Cr",
                             "Day_Move_%",
                             "ROC_%",
