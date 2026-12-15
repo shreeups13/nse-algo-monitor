@@ -233,7 +233,6 @@ def analyze_stock(
     interval: str,
     min_price: float,
     max_price: float,
-    min_curr_turnover_cr: float,
     rvol_min: float,
     roc_threshold: float,
     roc_period: int,
@@ -277,11 +276,8 @@ def analyze_stock(
         if len(today_df) < max(2, base_bars):
             return None
 
-        # Current-day cumulative turnover in ₹ Crores (must be strictly > min_curr_turnover_cr)
         today_tp = (today_df["High"] + today_df["Low"] + today_df["Close"]) / 3.0
         curr_turnover_cr = float((today_tp * today_df["Volume"]).sum()) / 1e7
-        if not (curr_turnover_cr > min_curr_turnover_cr):
-            return None
 
         day_open = float(today_df["Open"].iloc[0])
         prev_days_df = data[~today_mask]
@@ -316,11 +312,8 @@ def analyze_stock(
         )
         base_slice = today_df.iloc[:base_bars]
     else:
-        # 1d fallback: current day's rupee turnover in ₹ Crores (> min_curr_turnover_cr)
         latest_tp = float((latest["High"] + latest["Low"] + latest["Close"]) / 3.0)
         curr_turnover_cr = (latest_tp * float(latest["Volume"])) / 1e7
-        if not (curr_turnover_cr > min_curr_turnover_cr):
-            return None
 
         now_ist = datetime.now(IST)
         mins_open = max(
@@ -453,7 +446,6 @@ def run_scanner(
     period: str,
     min_price: float,
     max_price: float,
-    min_curr_turnover_cr: float,
     rvol_min: float,
     roc_threshold: float,
     roc_period: int,
@@ -491,7 +483,6 @@ def run_scanner(
                     interval=interval,
                     min_price=min_price,
                     max_price=max_price,
-                    min_curr_turnover_cr=min_curr_turnover_cr,
                     rvol_min=rvol_min,
                     roc_threshold=roc_threshold,
                     roc_period=roc_period,
@@ -594,10 +585,6 @@ max_price = col_p2.number_input(
     "Max Price (₹)", min_value=50.0, max_value=50000.0, value=700.0, step=50.0
 )
 
-min_curr_turnover_cr = st.sidebar.number_input(
-    "Min Current Day Turnover (> ₹ Cr)", min_value=1.0, max_value=1000.0, value=1.0, step=0.5
-)
-
 col_m1, col_m2 = st.sidebar.columns(2)
 min_day_move_pct = col_m1.number_input(
     "Min Day Move (%)", min_value=0.1, max_value=10.0, value=0.50, step=0.1
@@ -659,7 +646,6 @@ def render_live_scanner():
         period=period,
         min_price=float(min_price),
         max_price=float(max_price),
-        min_curr_turnover_cr=float(min_curr_turnover_cr),
         rvol_min=float(rvol_min),
         roc_threshold=float(roc_threshold),
         roc_period=int(roc_period),
@@ -673,7 +659,6 @@ def render_live_scanner():
     status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
     st.caption(
         f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | "
-        f"Curr Turnover: **> ₹{min_curr_turnover_cr:.1f} Cr** | "
         f"Day Move: **±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}%** | "
         f"Burst ROC({roc_period}): **±{roc_threshold:.2f}%** | Status: **{status_label}** | "
         f"Universe: **{universe_source}**"
@@ -681,8 +666,8 @@ def render_live_scanner():
 
     if df_signals.empty:
         st.info(
-            f"Scanned {len(filtered_tickers)} stocks — none currently meet Current Day Turnover "
-            f"> ₹{min_curr_turnover_cr:.1f} Cr and the ±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}% breakout criteria."
+            f"Scanned {len(filtered_tickers)} stocks — none currently match the "
+            f"±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}% breakout criteria."
         )
     else:
         if signal_filter == "BUY Only":
@@ -784,3 +769,4 @@ def render_live_scanner():
 
 
 render_live_scanner()
+
