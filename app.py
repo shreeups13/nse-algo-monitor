@@ -13,7 +13,7 @@ IST = ZoneInfo("Asia/Kolkata")
 @st.cache_data(ttl=21600, show_spinner="Fetching latest NSE Bhavcopy universe...")
 def fetch_nse_universe(
     min_price: float = 30.0,
-    max_price: float = 700.0,
+    max_price: float = 1000.0,
     min_turnover_cr: float = 10.0,
 ) -> tuple[list[str], dict[str, dict], str]:
     """Downloads latest NSE Full Bhavcopy and filters EQ stocks by price band and turnover."""
@@ -437,13 +437,13 @@ period = "6mo" if interval == "1d" else "5d"
 
 col_p1, col_p2 = st.sidebar.columns(2)
 min_price = col_p1.number_input("Min Price (₹)", min_value=1.0, max_value=10000.0, value=30.0, step=10.0)
-max_price = col_p2.number_input("Max Price (₹)", min_value=50.0, max_value=50000.0, value=700.0, step=50.0)
+max_price = col_p2.number_input("Max Price (₹)", min_value=50.0, max_value=50000.0, value=1000.0, step=50.0)
 
 min_turnover_cr = st.sidebar.number_input("Min Prev Day Turnover (₹ Cr)", min_value=0.0, max_value=1000.0, value=15.0, step=5.0)
 
 col_m1, col_m2 = st.sidebar.columns(2)
 min_day_move_pct = col_m1.number_input("Min Day Move (%)", min_value=0.1, max_value=10.0, value=0.50, step=0.1)
-max_day_move_pct = col_m2.number_input("Max Day Move (%)", min_value=1.0, max_value=20.0, value=3.50, step=0.25)
+max_day_move_pct = col_m2.number_input("Max Day Move (%)", min_value=1.0, max_value=20.0, value=15.00, step=0.25)
 
 roc_threshold = st.sidebar.number_input("Burst ROC Threshold (±%)", min_value=0.1, max_value=15.0, value=0.55, step=0.05)
 roc_period = st.sidebar.slider("ROC Lookback Bars", min_value=2, max_value=20, value=4)
