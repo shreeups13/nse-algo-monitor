@@ -1,10 +1,7 @@
 streamlit
+yfinance
 pandas
 numpy
 plotly
-pdfplumber
-pypdf
 openpyxl
-yfinance
-requests
-
+google-genai
