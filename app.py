@@ -128,6 +128,8 @@ def analyze_stock(
     atr_pct_min: float,
     base_bars: int,
     min_room_pct: float,
+    max_vwap_stretch_pct: float = 1.25,
+    max_chase_pct: float = 0.85,
     strict_zone_filter: bool = False,
     only_today_data: bool = False,
 ) -> dict | None:
@@ -140,6 +142,7 @@ def analyze_stock(
         return None
 
     latest = data.iloc[-1]
+    prev_bar = data.iloc[-2]
     cmp_val = float(latest["Close"])
     if not (min_price <= cmp_val <= max_price):
         return None
@@ -253,6 +256,20 @@ def analyze_stock(
     room_to_supply_pct = ((supply_zone - cmp_val) / cmp_val) * 100.0
     room_to_demand_pct = ((cmp_val - demand_zone) / cmp_val) * 100.0
 
+    # Anti-reversal trend, stretch & candle confirmation
+    ema9_val = float(data["Close"].ewm(span=9, adjust=False).mean().iloc[-1])
+    ema21_val = float(data["Close"].ewm(span=21, adjust=False).mean().iloc[-1])
+    vwap_dist_pct = ((cmp_val - vwap_val) / vwap_val) * 100.0
+
+    latest_open = float(latest["Open"])
+    is_green_candle = cmp_val > latest_open
+    is_red_candle = cmp_val < latest_open
+    higher_close = cmp_val > float(prev_bar["Close"])
+    lower_close = cmp_val < float(prev_bar["Close"])
+
+    dist_from_base_buy = ((cmp_val - base_high) / base_high) * 100.0 if base_high > 0 else 0.0
+    dist_from_base_sell = ((base_low - cmp_val) / base_low) * 100.0 if base_low > 0 else 0.0
+
     # Impulse Velocity Score (0 - 100): prioritizes live acceleration + RVOL
     rvol_score = min(rvol_val / 3.0, 1.0) * 35.0
     roc_score = min(abs(roc_val) / (roc_threshold * 2.0), 1.0) * 40.0
@@ -273,18 +290,26 @@ def analyze_stock(
         (roc_val >= roc_threshold)
         and (day_move_pct >= min_day_move_pct)
         and (cmp_val > vwap_val)
-        and (cmp_val > base_high)
-        and (clv >= 0.50)
-        and (rsi_val >= 52.0)
+        and (0.0 < vwap_dist_pct <= max_vwap_stretch_pct)
+        and (ema9_val > ema21_val)
+        and (0.0 <= dist_from_base_buy <= max_chase_pct)
+        and is_green_candle
+        and higher_close
+        and (clv >= 0.60)
+        and (54.0 <= rsi_val <= 72.0)
         and room_buy_ok
     )
     is_sell = (
         (roc_val <= -roc_threshold)
         and (day_move_pct <= -min_day_move_pct)
         and (cmp_val < vwap_val)
-        and (cmp_val < base_low)
-        and (clv <= 0.50)
-        and (rsi_val <= 48.0)
+        and (-max_vwap_stretch_pct <= vwap_dist_pct < 0.0)
+        and (ema9_val < ema21_val)
+        and (0.0 <= dist_from_base_sell <= max_chase_pct)
+        and is_red_candle
+        and lower_close
+        and (clv <= 0.40)
+        and (28.0 <= rsi_val <= 46.0)
         and room_sell_ok
     )
 
@@ -311,6 +336,7 @@ def analyze_stock(
         "Day_Move_%": round(day_move_pct, 2),
         "ROC_%": round(roc_val, 2),
         "RVOL": round(rvol_val, 2),
+        "VWAP_Dist_%": round(vwap_dist_pct, 2),
         "Base_Range": f"{round(base_low, 2)} - {round(base_high, 2)}",
         "Entry_Trigger": round(entry, 2),
         "Target_1%": round(target_1pct, 2),
@@ -339,6 +365,8 @@ def run_scanner(
     atr_pct_min: float,
     base_bars: int,
     min_room_pct: float,
+    max_vwap_stretch_pct: float,
+    max_chase_pct: float,
     strict_zone_filter: bool,
     only_today_data: bool,
     batch_size: int = 120,
@@ -378,6 +406,8 @@ def run_scanner(
                     atr_pct_min=atr_pct_min,
                     base_bars=base_bars,
                     min_room_pct=min_room_pct,
+                    max_vwap_stretch_pct=max_vwap_stretch_pct,
+                    max_chase_pct=max_chase_pct,
                     strict_zone_filter=strict_zone_filter,
                     only_today_data=only_today_data,
                 )
@@ -418,6 +448,7 @@ def style_entry_column(df: pd.DataFrame):
             "Day_Move_%": "{:.2f}",
             "ROC_%": "{:.2f}",
             "RVOL": "{:.2f}",
+            "VWAP_Dist_%": "{:.2f}",
             "Entry_Trigger": "{:.2f}",
             "Target_1%": "{:.2f}",
             "Stop_Loss": "{:.2f}",
@@ -464,6 +495,8 @@ roc_period = st.sidebar.slider("ROC Lookback Bars", min_value=2, max_value=20, v
 rvol_min = st.sidebar.slider("Min Time-Adjusted RVOL", min_value=1.0, max_value=5.0, value=1.2, step=0.1)
 base_bars = st.sidebar.slider("Opening Base Candles", min_value=1, max_value=6, value=3)
 min_room_pct = st.sidebar.number_input("Min Clear Room to Zone (%)", min_value=0.5, max_value=5.0, value=0.80, step=0.1)
+max_vwap_stretch_pct = st.sidebar.number_input("Max VWAP Stretch (%)", min_value=0.25, max_value=5.0, value=1.25, step=0.05)
+max_chase_pct = st.sidebar.number_input("Max Breakout Chase (%)", min_value=0.1, max_value=5.0, value=0.85, step=0.05)
 atr_pct_min = st.sidebar.number_input("Min ATR %", min_value=0.1, max_value=10.0, value=0.25, step=0.05)
 strict_zone_filter = st.sidebar.checkbox("Strict Demand/Supply Room Filter", value=False)
 only_today_data = st.sidebar.checkbox("Require Today's Live Candles Only", value=False)
@@ -499,6 +532,8 @@ def render_live_scanner():
         atr_pct_min=float(atr_pct_min),
         base_bars=int(base_bars),
         min_room_pct=float(min_room_pct),
+        max_vwap_stretch_pct=float(max_vwap_stretch_pct),
+        max_chase_pct=float(max_chase_pct),
         strict_zone_filter=bool(strict_zone_filter),
         only_today_data=bool(only_today_data),
     )
@@ -506,13 +541,13 @@ def render_live_scanner():
     status_label = "AUTO-REFRESH ON (60s)" if auto_refresh else "AUTO-REFRESH OFF"
     st.caption(
         f"Last Scan: **{last_scan_ist}** | TF: **{interval}** | Day Move Window: **±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}%** | "
-        f"Burst ROC({roc_period}): **±{roc_threshold:.2f}%** | Status: **{status_label}** | Universe: **{universe_source}**"
+        f"Burst ROC({roc_period}): **±{roc_threshold:.2f}%** | VWAP Cap: **±{max_vwap_stretch_pct:.2f}%** | Status: **{status_label}** | Universe: **{universe_source}**"
     )
 
     if df_signals.empty:
         st.info(
             f"Scanned {len(filtered_tickers)} stocks — none are currently breaking out inside the "
-            f"±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}% expansion window."
+            f"±{min_day_move_pct:.2f}% to ±{max_day_move_pct:.2f}% expansion window with anti-reversal confirmation."
         )
     else:
         if signal_filter == "BUY Only":
@@ -537,6 +572,7 @@ def render_live_scanner():
             "Day_Move_%",
             "ROC_%",
             "RVOL",
+            "VWAP_Dist_%",
             "Base_Range",
             "Entry_Trigger",
             "Target_1%",
@@ -562,3 +598,4 @@ def render_live_scanner():
 
 
 render_live_scanner()
+
