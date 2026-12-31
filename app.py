@@ -60,7 +60,6 @@ def fetch_nse_universe(
         except Exception:
             continue
 
-    # Fallback list if NSE archive is temporarily unreachable
     try:
         resp_tm = requests.get(
             "https://www.niftyindices.com/IndexConstituent/ind_niftytotalmarket_list.csv",
@@ -77,10 +76,10 @@ def fetch_nse_universe(
     return [], "Could not load stock list"
 
 
-def get_nearest_support_resistance(df: pd.DataFrame, current_price: float, lookback: int = 40) -> tuple[float, float]:
-    """Finds nearest support (floor) and resistance (ceiling) to check if there is room for a 1% move."""
+def get_nearest_support_resistance(df: pd.DataFrame, current_price: float, lookback: int = 60) -> tuple[float, float]:
+    """Finds nearest real swing support (floor) and resistance (ceiling)."""
     recent = df.tail(lookback)
-    if len(recent) < 5:
+    if len(recent) < 10:
         return np.nan, np.nan
 
     highs = recent["High"].to_numpy()
@@ -95,12 +94,6 @@ def get_nearest_support_resistance(df: pd.DataFrame, current_price: float, lookb
     resistance = float(above.min()) if above.size > 0 else float(highs.max())
     support = float(below.max()) if below.size > 0 else float(lows.min())
 
-    rng = float(highs.max() - lows.min())
-    if resistance <= current_price:
-        resistance = current_price + max(rng, current_price * 0.015)
-    if support >= current_price:
-        support = current_price - max(rng, current_price * 0.015)
-
     return support, resistance
 
 
@@ -111,80 +104,111 @@ def analyze_for_1pct_move(
     min_strength_score: float = 55.0,
 ) -> dict | None:
     """
-    Automated check behind the scenes:
-    1. Stock has high sudden volume (big players are active).
-    2. Stock is moving cleanly in one direction (above/below average price).
-    3. Stock has enough volatility & clear space to hit a 1% target.
+    Early-entry intraday momentum scanner designed to avoid buying tops / selling bottoms:
+    1. Enters on FRESH breakouts (within last 3 bars) or clean EMA/VWAP pullbacks.
+    2. Caps VWAP stretch & RSI to avoid exhausted reversals.
+    3. Strictly requires clear room to support/resistance for a 1% target.
     """
     if df is None or df.empty or "Close" not in df.columns:
         return None
 
-    data = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-    if len(data) < 30 or not isinstance(data.index, pd.DatetimeIndex):
+    data = df.dropna(subset=["Open", "High", "Low", "Close", "Volume"]).copy()
+    if len(data) < 35 or not isinstance(data.index, pd.DatetimeIndex):
         return None
 
     latest = data.iloc[-1]
+    prev = data.iloc[-2]
     cmp_val = float(latest["Close"])
     if not (min_price <= cmp_val <= max_price):
         return None
 
-    # Short-term speed check (last 4 candles = 20 mins on 5m chart)
-    past_close = float(data["Close"].iloc[-5])
-    if past_close <= 0 or np.isnan(past_close):
-        return None
-    recent_move_pct = ((cmp_val - past_close) / past_close) * 100.0
-    if abs(recent_move_pct) < 0.35:
-        return None
-
-    # Session calculations (Indian Standard Time)
+    # Session calculations (IST)
     ist_idx = data.index.tz_convert(IST) if data.index.tz is not None else data.index.tz_localize(IST)
     session_dates = ist_idx.date
     latest_date = session_dates[-1]
     today_df = data[session_dates == latest_date]
 
-    if len(today_df) < 3:
+    # Wait at least 15 mins (3 candles) so the opening range forms
+    if len(today_df) < 4:
         return None
 
     prev_days_df = data[session_dates != latest_date]
     prev_day_close = float(prev_days_df["Close"].iloc[-1]) if not prev_days_df.empty else float(today_df["Open"].iloc[0])
     day_move_pct = ((cmp_val - prev_day_close) / prev_day_close) * 100.0
 
-    # Ignore dead stocks (<0.6% move) and already exhausted stocks (>8% move)
-    if not (0.60 <= abs(day_move_pct) <= 8.0):
+    # Sweet spot: stock has started moving (>=0.3%) but is NOT already exhausted (<=3.5%)
+    if not (0.30 <= abs(day_move_pct) <= 3.50):
         return None
 
-    # Volume Activity vs Normal (RVOL)
+    # Relative Volume (RVOL)
     bars_elapsed = len(today_df)
     today_cum_vol = float(today_df["Volume"].sum())
     prior_cum_vols = [
         float(grp["Volume"].iloc[:bars_elapsed].sum())
         for _, grp in prev_days_df.groupby(ist_idx[session_dates != latest_date].date)
-        if len(grp) >= min(bars_elapsed, 3)
+        if len(grp) >= min(bars_elapsed, 4)
     ]
     tod_rvol = (today_cum_vol / float(np.mean(prior_cum_vols))) if (prior_cum_vols and np.mean(prior_cum_vols) > 0) else 1.0
     avg_bar_vol = float(data["Volume"].iloc[-21:-1].mean())
     bar_rvol = (float(latest["Volume"]) / avg_bar_vol) if avg_bar_vol > 0 else 1.0
     rvol = max(tod_rvol, bar_rvol)
 
-    if rvol < 1.3:
+    if rvol < 1.25:
         return None
 
-    # Intraday Fair Value (VWAP)
+    # Intraday VWAP & Distance from VWAP (anti-chasing filter)
     typical_price = (data["High"] + data["Low"] + data["Close"]) / 3.0
     pv = typical_price * data["Volume"]
-    vwap = float(
-        (pv.groupby(session_dates).cumsum() / data["Volume"].groupby(session_dates).cumsum().replace(0, np.nan)).iloc[-1]
-    )
+    vwap_series = pv.groupby(session_dates).cumsum() / data["Volume"].groupby(session_dates).cumsum().replace(0, np.nan)
+    vwap = float(vwap_series.iloc[-1])
+    if np.isnan(vwap) or vwap <= 0:
+        return None
 
-    # Opening range (first 15 mins = 3 candles of 5m)
+    vwap_dist_pct = ((cmp_val - vwap) / vwap) * 100.0
+    # Reject if price is stretched > 1.2% away from VWAP (high reversal risk)
+    if abs(vwap_dist_pct) > 1.20 or abs(vwap_dist_pct) < 0.05:
+        return None
+
+    # Short-term trend EMAs (9 & 21)
+    ema9 = data["Close"].ewm(span=9, adjust=False).mean()
+    ema21 = data["Close"].ewm(span=21, adjust=False).mean()
+    ema9_val = float(ema9.iloc[-1])
+    ema21_val = float(ema21.iloc[-1])
+
+    # Opening range (first 15 mins = 3 candles)
     open_high = float(today_df["High"].iloc[:3].max())
     open_low = float(today_df["Low"].iloc[:3].min())
 
-    # Candle closing strength (did buyers/sellers hold control?)
-    bar_range = float(latest["High"] - latest["Low"])
-    clv = ((cmp_val - float(latest["Low"])) / bar_range) if bar_range > 0 else 0.5
+    # Check if breakout is FRESH (occurred within the last 3 candles)
+    recent_closes = data["Close"].iloc[-4:-1]
+    fresh_buy_breakout = (cmp_val > open_high) and (recent_closes.min() <= open_high * 1.002)
+    fresh_sell_breakout = (cmp_val < open_low) and (recent_closes.max() >= open_low * 0.998)
 
-    # Volatility check (can this stock actually move 1%?)
+    # Check if it's a clean pullback bounce off EMA9 / VWAP in trend direction
+    latest_open = float(latest["Open"])
+    latest_high = float(latest["High"])
+    latest_low = float(latest["Low"])
+    bullish_candle = cmp_val > latest_open and cmp_val > float(prev["High"]) * 0.999
+    bearish_candle = cmp_val < latest_open and cmp_val < float(prev["Low"]) * 1.001
+
+    buy_pullback = (
+        (ema9_val > ema21_val)
+        and (latest_low <= ema9_val * 1.002 or latest_low <= vwap * 1.002)
+        and bullish_candle
+    )
+    sell_pullback = (
+        (ema9_val < ema21_val)
+        and (latest_high >= ema9_val * 0.998 or latest_high >= vwap * 0.998)
+        and bearish_candle
+    )
+
+    # Candle closing strength & wick rejection guard
+    bar_range = latest_high - latest_low
+    if bar_range <= 0:
+        return None
+    clv = (cmp_val - latest_low) / bar_range
+
+    # ATR volatility check (needs enough movement power for 1%)
     prev_close = data["Close"].shift(1)
     tr = pd.concat(
         [data["High"] - data["Low"], (data["High"] - prev_close).abs(), (data["Low"] - prev_close).abs()],
@@ -192,66 +216,75 @@ def analyze_for_1pct_move(
     ).max(axis=1)
     atr_val = float(tr.ewm(alpha=1 / 14, min_periods=14, adjust=False).mean().iloc[-1])
     atr_pct = (atr_val / cmp_val) * 100.0
-    if atr_pct < 0.25 or np.isnan(vwap):
+    if atr_pct < 0.22:
         return None
 
-    # Momentum check (RSI)
+    # Ignore sudden massive climax spike candles (> 2.5x ATR = usually immediately reverses)
+    if (bar_range / atr_val) > 2.5:
+        return None
+
+    # Momentum check (RSI) with OVERBOUGHT / OVERSOLD protection
     delta = data["Close"].diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, min_periods=14, adjust=False).mean()
     rsi = float((100.0 - (100.0 / (1.0 + (gain / loss.replace(0, np.nan))))).iloc[-1])
 
-    # Clear Space to 1% Target
+    # Nearest Support / Resistance room check (STRICT GATE)
     support, resistance = get_nearest_support_resistance(data.iloc[:-1], cmp_val)
-    room_up_pct = ((resistance - cmp_val) / cmp_val) * 100.0
-    room_down_pct = ((cmp_val - support) / cmp_val) * 100.0
+    room_up_pct = ((resistance - cmp_val) / cmp_val) * 100.0 if not np.isnan(resistance) and resistance > cmp_val else 1.5
+    room_down_pct = ((cmp_val - support) / cmp_val) * 100.0 if not np.isnan(support) and support < cmp_val else 1.5
 
-    # Simple 0–100 Strength Score
-    vol_score = min(rvol / 3.0, 1.0) * 35.0
-    speed_score = min(abs(recent_move_pct) / 1.0, 1.0) * 40.0
-    move_power_score = min(atr_pct / 0.7, 1.0) * 25.0
-    strength_score = round(vol_score + speed_score + move_power_score, 1)
-
-    if strength_score < min_strength_score:
-        return None
-
-    # Clear BUY or SELL rules
+    # Entry signals
     is_buy = (
-        recent_move_pct >= 0.35
-        and day_move_pct >= 0.60
-        and cmp_val > vwap
-        and cmp_val > open_high
-        and clv >= 0.55
-        and rsi >= 54
+        day_move_pct >= 0.30
+        and vwap_dist_pct > 0
+        and ema9_val >= ema21_val
+        and (52.0 <= rsi <= 68.0)  # Sweet spot: strong, NOT overbought
+        and clv >= 0.60             # Buyers closed near top (no heavy upper wick)
+        and (fresh_buy_breakout or buy_pullback)
+        and room_up_pct >= 0.85     # Hard gate: must have clear room for ~1% move
     )
+
     is_sell = (
-        recent_move_pct <= -0.35
-        and day_move_pct <= -0.60
-        and cmp_val < vwap
-        and cmp_val < open_low
-        and clv <= 0.45
-        and rsi <= 46
+        day_move_pct <= -0.30
+        and vwap_dist_pct < 0
+        and ema9_val <= ema21_val
+        and (32.0 <= rsi <= 48.0)  # Sweet spot: weak, NOT oversold
+        and clv <= 0.40             # Sellers closed near bottom (no heavy lower wick)
+        and (fresh_sell_breakout or sell_pullback)
+        and room_down_pct >= 0.85   # Hard gate: must have clear room for ~1% move
     )
 
     if is_buy:
         action = "BUY"
-        entry = open_high
-        target_1pct = cmp_val * 1.01
-        stop_loss = max(support, cmp_val - (atr_val * 1.2))
+        entry = latest_high  # Trigger only if price breaks slightly above current candle high
+        target_1pct = entry * 1.01
+        stop_loss = max(cmp_val - (atr_val * 1.5), min(latest_low, ema9_val) * 0.998)
         clear_room = room_up_pct
-        reason = "Strong buying + high volume above average price"
+        setup_type = "Fresh Breakout" if fresh_buy_breakout else "EMA/VWAP Pullback"
+        reason = f"{setup_type} | RSI {rsi:.0f} | VWAP +{vwap_dist_pct:.2f}%"
     elif is_sell:
         action = "SELL"
-        entry = open_low
-        target_1pct = cmp_val * 0.99
-        stop_loss = min(resistance, cmp_val + (atr_val * 1.2))
+        entry = latest_low   # Trigger only if price breaks slightly below current candle low
+        target_1pct = entry * 0.99
+        stop_loss = min(cmp_val + (atr_val * 1.5), max(latest_high, ema9_val) * 1.002)
         clear_room = room_down_pct
-        reason = "Strong selling + high volume below average price"
+        setup_type = "Fresh Breakdown" if fresh_sell_breakout else "EMA/VWAP Rejection"
+        reason = f"{setup_type} | RSI {rsi:.0f} | VWAP {vwap_dist_pct:.2f}%"
     else:
         return None
 
-    # Easy-to-read rating for beginners
-    if strength_score >= 75 and clear_room >= 0.9:
+    # Strength score prioritizing fresh setups + volume + clear room (not chasing huge moves)
+    vol_score = min(rvol / 2.8, 1.0) * 35.0
+    room_score = min(clear_room / 1.5, 1.0) * 30.0
+    vwap_freshness_score = max(0.0, 1.0 - (abs(vwap_dist_pct) / 1.2)) * 20.0
+    trend_score = 15.0 if ((is_buy and fresh_buy_breakout) or (is_sell and fresh_sell_breakout)) else 10.0
+    strength_score = round(vol_score + room_score + vwap_freshness_score + trend_score, 1)
+
+    if strength_score < min_strength_score:
+        return None
+
+    if strength_score >= 75 and clear_room >= 1.0:
         rating = "🔥 VERY STRONG"
     elif strength_score >= 60:
         rating = "✅ STRONG"
@@ -263,13 +296,15 @@ def analyze_for_1pct_move(
         "Rating": rating,
         "Score (0-100)": strength_score,
         "Current Price (₹)": round(cmp_val, 2),
-        "Buy/Sell Above/Below": round(entry, 2),
+        "Trigger Entry (₹)": round(entry, 2),
         "1% Target (₹)": round(target_1pct, 2),
         "Safety Stop Loss (₹)": round(stop_loss, 2),
         "Today's Move %": round(day_move_pct, 2),
+        "VWAP Dist %": round(vwap_dist_pct, 2),
+        "RSI": round(rsi, 1),
         "Volume Activity": f"{round(rvol, 1)}x normal",
         "Clear Room to Target %": round(clear_room, 2),
-        "Why Picked": reason,
+        "Setup & Reason": reason,
     }
 
 
@@ -317,7 +352,6 @@ def scan_market(
 
 
 def color_rows(df: pd.DataFrame):
-    """Colors BUY rows soft green and SELL rows soft red so you can spot them instantly."""
     def style_action(val):
         if val == "BUY":
             return "background-color: rgba(22, 163, 74, 0.25); color: #15803d; font-weight: bold;"
@@ -329,10 +363,12 @@ def color_rows(df: pd.DataFrame):
         {
             "Score (0-100)": "{:.1f}",
             "Current Price (₹)": "₹{:.2f}",
-            "Buy/Sell Above/Below": "₹{:.2f}",
+            "Trigger Entry (₹)": "₹{:.2f}",
             "1% Target (₹)": "₹{:.2f}",
             "Safety Stop Loss (₹)": "₹{:.2f}",
             "Today's Move %": "{:+.2f}%",
+            "VWAP Dist %": "{:+.2f}%",
+            "RSI": "{:.1f}",
             "Clear Room to Target %": "{:.2f}%",
         }
     )
@@ -344,15 +380,15 @@ def to_excel_or_csv(df: pd.DataFrame) -> tuple[bytes, str, str]:
         buf = BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as writer:
             df.to_excel(writer, index=False, sheet_name="1Pct_Picks")
-        return buf.getvalue(), f"easy_1pct_picks_{ts}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        return buf.getvalue(), f"early_1pct_picks_{ts}.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     except ModuleNotFoundError:
-        return df.to_csv(index=False).encode("utf-8"), f"easy_1pct_picks_{ts}.csv", "text/csv"
+        return df.to_csv(index=False).encode("utf-8"), f"early_1pct_picks_{ts}.csv", "text/csv"
 
 
-# -------------------- SIMPLE UI FOR BEGINNERS --------------------
-st.set_page_config(page_title="Simple 1% Stock Scanner", layout="wide")
-st.title("Simple 1% Stock Picker (NSE Live)")
-st.markdown("Automatically finds stocks with **strong buying or selling momentum** aimed at a **1% quick move**.")
+# -------------------- UI --------------------
+st.set_page_config(page_title="Early 1% Stock Scanner", layout="wide")
+st.title("Early-Entry 1% Stock Picker (NSE Live)")
+st.markdown("Finds **fresh breakouts & clean pullbacks** with clear room to hit **1%**, filtering out overextended spikes.")
 
 with st.sidebar:
     st.header("Simple Controls")
@@ -387,8 +423,9 @@ def show_live_picks():
 
     if df_all.empty:
         st.info(
-            "No strong 1% movers right now. Either the market is closed, or stocks are moving slowly. "
-            "Try changing **Pick Quality** in the left sidebar to **Show More Stocks (Score 45+)**."
+            "No fresh, non-extended 1% setups right now. "
+            "This is normal during choppy markets or lunch hours (12:00–1:30 PM IST). "
+            "Try **Show More Stocks (Score 45+)** or wait for the next breakout."
         )
         return
 
@@ -399,22 +436,20 @@ def show_live_picks():
     else:
         df_show = df_all.copy()
 
-    # Quick summary numbers at the top
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Strong Stocks Found", len(df_show))
+    c1.metric("Fresh Setups Found", len(df_show))
     c2.metric("BUY Signals (Up)", int((df_show["Action"] == "BUY").sum()))
     c3.metric("SELL Signals (Down)", int((df_show["Action"] == "SELL").sum()))
     c4.metric("Strongest Pick", df_show.iloc[0]["Stock"] if not df_show.empty else "—")
 
-    # Quick plain-English guide
-    with st.expander("📖 How to read this table (Beginner Guide)"):
+    with st.expander("📖 How to use Trigger Entry (Avoid Fakeouts)"):
         st.markdown(
             """
-            - **Rating:** Look for **🔥 VERY STRONG** first — these have high volume and clear space to move 1%.
-            - **Action:** **BUY** means the stock is shooting up; **SELL** means it is falling fast (short-selling).
-            - **1% Target (₹):** The automatic exit price for a 1% profit from the current price.
-            - **Safety Stop Loss (₹):** Exit immediately if the price hits this level to protect your money.
-            - **Clear Room to Target %:** Shows how far the stock can move before hitting a hurdle. Above **0.9%** is ideal.
+            - **Trigger Entry (₹):** Do **not** buy/sell immediately at market price. Place a stop-limit/trigger order at this level so you only enter if momentum actually continues.
+            - **1% Target (₹):** Set your target **1% from the Trigger Entry**.
+            - **Safety Stop Loss (₹):** Hard exit below the recent candle low / EMA9 (for BUY) or above high / EMA9 (for SELL).
+            - **VWAP Dist %:** Kept below **1.2%** so you don't chase overstretched stocks.
+            - **RSI:** Kept between **52–68 (BUY)** and **32–48 (SELL)** to stay out of reversal zones.
             """
         )
 
